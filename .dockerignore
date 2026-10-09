@@ -1,0 +1,13 @@
+**/.env
+**/.env.*
+**/*credentials*.json
+**/*.log
+**/*.zip
+**/http-sms
+**/http-sms.exe*
+**/telegram-bot
+**/node_modules
+**/.output
+**/.git
+partition
+deploy.zip

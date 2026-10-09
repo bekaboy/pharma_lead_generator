@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+*credentials*.json
+root.crt
+http-sms
+http-sms.exe
+http-sms.exe~
+telegram-bot
+*.exe
+*.log
+*.zip
+.DS_Store
+node_modules
+.output
