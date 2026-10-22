@@ -38,19 +38,37 @@ func BearerAuth(logger telemetry.Logger, tracer telemetry.Tracer, authClient *au
 
 		token, err := authClient.VerifyIDToken(context.Background(), authToken)
 		if err != nil {
-			msg := fmt.Sprintf("invalid firebase id token [%s]", authToken)
+			msg := "invalid firebase id token"
 			ctxLogger.Warn(tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
 			return c.Next()
 		}
 
 		span.AddEvent(fmt.Sprintf("[%s] token is valid", bearerScheme))
 
-		authUser := entities.AuthContext{
-			Email: token.Claims["email"].(string),
-			ID:    entities.UserID(token.Claims["user_id"].(string)),
+		authUser, ok := authContextFromToken(token)
+		if !ok {
+			ctxLogger.Warn(fmt.Errorf("firebase id token has no user identifier"))
+			return c.Next()
 		}
 
 		c.Locals(ContextKeyAuthUserID, authUser)
 		return c.Next()
 	}
+}
+
+func authContextFromToken(token *auth.Token) (entities.AuthContext, bool) {
+	userID, _ := token.Claims["user_id"].(string)
+	if userID == "" {
+		userID, _ = token.Claims["sub"].(string)
+	}
+	if userID == "" {
+		return entities.AuthContext{}, false
+	}
+
+	email, _ := token.Claims["email"].(string)
+
+	return entities.AuthContext{
+		ID:    entities.UserID(userID),
+		Email: email,
+	}, true
 }

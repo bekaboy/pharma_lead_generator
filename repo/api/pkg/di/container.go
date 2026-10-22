@@ -127,6 +127,7 @@ func NewContainer(projectID string, version string) (container *Container) {
 	container.RegisterHeartbeatListeners()
 
 	container.RegisterUserRoutes()
+	container.RegisterTelegramAuthRoutes()
 	container.RegisterMessageSendScheduleRoutes()
 	container.RegisterMessageSendScheduleListeners()
 	container.RegisterUserListeners()
@@ -1226,6 +1227,32 @@ func (container *Container) BulkMessageHandler() (handler *handlers.BulkMessageH
 		container.BillingService(),
 		container.MessageService(),
 	)
+}
+
+// TelegramAuthService creates a new instance of services.TelegramAuthService
+func (container *Container) TelegramAuthService() (service *services.TelegramAuthService) {
+	container.logger.Debug(fmt.Sprintf("creating %T", service))
+	return services.NewTelegramAuthService(
+		container.Logger(),
+		container.Tracer(),
+		container.FirebaseAuthClient(),
+	)
+}
+
+// TelegramAuthHandler creates a new instance of handlers.TelegramAuthHandler
+func (container *Container) TelegramAuthHandler() (handler *handlers.TelegramAuthHandler) {
+	container.logger.Debug(fmt.Sprintf("creating %T", handler))
+	return handlers.NewTelegramAuthHandler(
+		container.Logger(),
+		container.Tracer(),
+		container.TelegramAuthService(),
+	)
+}
+
+// RegisterTelegramAuthRoutes registers routes for Telegram mini app authentication
+func (container *Container) RegisterTelegramAuthRoutes() {
+	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.TelegramAuthHandler{}))
+	container.TelegramAuthHandler().RegisterRoutes(container.App())
 }
 
 // UserHandler creates a new instance of handlers.MessageHandler

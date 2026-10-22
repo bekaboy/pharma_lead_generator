@@ -12,5 +12,5 @@ type AuthContext struct {
 
 // IsNoop checks if a user is empty
 func (user AuthContext) IsNoop() bool {
-	return user.ID == "" || user.Email == ""
+	return user.ID == ""
 }
