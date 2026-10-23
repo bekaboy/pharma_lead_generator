@@ -1,0 +1,112 @@
+package entities
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+	"gorm.io/gorm"
+)
+
+// BulkCSVFile is a saved, editable CSV message batch.
+type BulkCSVFile struct {
+	ID               uuid.UUID      `json:"id" gorm:"type:uuid;primaryKey" example:"32343a19-da5e-4b1b-a767-3298a73703cb"`
+	UserID           UserID         `json:"user_id" gorm:"type:string;index:idx_bulk_csv_files_user" example:"WB7DRDWrJZRGbYrv2CKGkqbzvqdC"`
+	Name             string         `json:"name" example:"October broadcast"`
+	OriginalFilename string         `json:"original_filename" example:"october.csv"`
+	DefaultSender    string         `json:"default_sender" example:"+18005550199"`
+	DefaultContent   string         `json:"default_content" example:"Hello from httpSMS"`
+	Status           string         `json:"status" gorm:"default:draft" example:"draft"`
+	Revision         uint           `json:"revision" gorm:"default:1" example:"1"`
+	RowCount         int            `json:"row_count" example:"295"`
+	ValidCount       int            `json:"valid_count" example:"295"`
+	InvalidCount     int            `json:"invalid_count" example:"0"`
+	SourceHeaders    pq.StringArray `json:"source_headers" gorm:"type:text[]" swaggertype:"array,string"`
+	Warnings         pq.StringArray `json:"warnings" gorm:"type:text[]" swaggertype:"array,string"`
+	LastSentAt       *time.Time     `json:"last_sent_at,omitempty"`
+	CreatedAt        time.Time      `json:"created_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
+	DeletedAt        gorm.DeletedAt `json:"-" gorm:"index"`
+
+	Rows []BulkCSVRow `json:"rows,omitempty" gorm:"foreignKey:FileID;constraint:OnDelete:CASCADE"`
+}
+
+// BulkCSVRow is one recipient row in a saved CSV file.
+type BulkCSVRow struct {
+	ID                uuid.UUID         `json:"id" gorm:"type:uuid;primaryKey"`
+	FileID            uuid.UUID         `json:"file_id" gorm:"type:uuid;index:idx_bulk_csv_rows_file_position,priority:1"`
+	Position          int               `json:"position" gorm:"index:idx_bulk_csv_rows_file_position,priority:2"`
+	PhoneNumber       string            `json:"phone_number" example:"+18005550100"`
+	Sender            string            `json:"sender" example:"+18005550199"`
+	ContentOverride   *string           `json:"content_override,omitempty" example:"Hello Alice"`
+	SendAt            *time.Time        `json:"send_at,omitempty"`
+	AttachmentURLs    pq.StringArray    `json:"attachment_urls" gorm:"type:text[]" swaggertype:"array,string"`
+	Extra             map[string]string `json:"extra,omitempty" gorm:"type:jsonb;serializer:json"`
+	IsNew             bool              `json:"is_new"`
+	ValidationError   string            `json:"validation_error,omitempty"`
+	OriginalRowNumber *int              `json:"original_row_number,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
+}
+
+// BulkCSVSnapshotRow is the immutable content captured when a batch is sent.
+type BulkCSVSnapshotRow struct {
+	Position       int        `json:"position"`
+	PhoneNumber    string     `json:"phone_number"`
+	Sender         string     `json:"sender"`
+	Content        string     `json:"content"`
+	SendAt         *time.Time `json:"send_at,omitempty"`
+	AttachmentURLs []string   `json:"attachment_urls,omitempty"`
+}
+
+// BulkCSVSend records one send attempt for a saved CSV file.
+type BulkCSVSend struct {
+	ID             uuid.UUID            `json:"id" gorm:"type:uuid;primaryKey"`
+	FileID         uuid.UUID            `json:"file_id" gorm:"type:uuid;index:idx_bulk_csv_sends_file"`
+	UserID         UserID               `json:"user_id" gorm:"type:string;index:idx_bulk_csv_sends_user;uniqueIndex:idx_bulk_csv_sends_user_key,priority:1"`
+	RequestID      string               `json:"request_id" gorm:"uniqueIndex"`
+	IdempotencyKey string               `json:"idempotency_key" gorm:"uniqueIndex:idx_bulk_csv_sends_user_key,priority:2"`
+	Status         string               `json:"status" gorm:"default:queued"`
+	Total          int                  `json:"total"`
+	Queued         int                  `json:"queued"`
+	Failed         int                  `json:"failed"`
+	Scheduled      int                  `json:"scheduled"`
+	Suppressed     int                  `json:"suppressed"`
+	Snapshot       []BulkCSVSnapshotRow `json:"snapshot" gorm:"type:jsonb;serializer:json"`
+	CreatedAt      time.Time            `json:"created_at"`
+	CompletedAt    *time.Time           `json:"completed_at,omitempty"`
+}
+
+// BulkCSVRecipientClaim reserves a recipient phone number for one saved CSV file.
+type BulkCSVRecipientClaim struct {
+	ID          uuid.UUID `json:"id" gorm:"type:uuid;primaryKey"`
+	UserID      UserID    `json:"user_id" gorm:"type:string;uniqueIndex:idx_bulk_csv_claims_user_phone,priority:1"`
+	PhoneNumber string    `json:"phone_number" gorm:"uniqueIndex:idx_bulk_csv_claims_user_phone,priority:2"`
+	FileID      uuid.UUID `json:"file_id" gorm:"type:uuid;index:idx_bulk_csv_claims_file"`
+	RowID       uuid.UUID `json:"row_id" gorm:"type:uuid"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// BulkOptOut is a recipient who must not receive bulk messages.
+type BulkOptOut struct {
+	ID          uuid.UUID `json:"id" gorm:"type:uuid;primaryKey"`
+	UserID      UserID    `json:"user_id" gorm:"type:string;uniqueIndex:idx_bulk_opt_outs_user_phone,priority:1"`
+	PhoneNumber string    `json:"phone_number" gorm:"uniqueIndex:idx_bulk_opt_outs_user_phone,priority:2"`
+	Reason      string    `json:"reason"`
+	Source      string    `json:"source"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+const (
+	BulkCSVStatusDraft    = "draft"
+	BulkCSVStatusReady    = "ready"
+	BulkCSVStatusSending  = "sending"
+	BulkCSVStatusSent     = "sent"
+	BulkCSVStatusArchived = "archived"
+
+	BulkCSVSendStatusQueued    = "queued"
+	BulkCSVSendStatusSending   = "sending"
+	BulkCSVSendStatusCompleted = "completed"
+	BulkCSVSendStatusPartial   = "partial"
+	BulkCSVSendStatusFailed    = "failed"
+)

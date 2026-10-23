@@ -119,6 +119,7 @@ func NewContainer(projectID string, version string) (container *Container) {
 	container.RegisterMessageRoutes()
 	container.RegisterAttachmentRoutes()
 	container.RegisterBulkMessageRoutes()
+	container.RegisterBulkCSVRoutes()
 
 	container.RegisterMessageThreadRoutes()
 	container.RegisterMessageThreadListeners()
@@ -409,6 +410,10 @@ ALTER TABLE discords ADD CONSTRAINT IF NOT EXISTS uni_discords_server_id CHECK (
 
 	if err = db.AutoMigrate(&entities.Message{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.Message{})))
+	}
+
+	if err = db.AutoMigrate(&entities.BulkCSVFile{}, &entities.BulkCSVRow{}, &entities.BulkCSVSend{}, &entities.BulkOptOut{}, &entities.BulkCSVRecipientClaim{}); err != nil {
+		container.logger.Fatal(stacktrace.Propagate(err, "cannot migrate bulk CSV entities"))
 	}
 
 	if err = db.AutoMigrate(&entities.MessageThread{}); err != nil {
@@ -840,6 +845,16 @@ func (container *Container) MessageRepository() (repository repositories.Message
 	)
 }
 
+// BulkCSVRepository creates a new instance of repositories.BulkCSVRepository
+func (container *Container) BulkCSVRepository() repositories.BulkCSVRepository {
+	container.logger.Debug("creating GORM repositories.BulkCSVRepository")
+	return repositories.NewGormBulkCSVRepository(
+		container.Logger(),
+		container.Tracer(),
+		container.DB(),
+	)
+}
+
 // PhoneAPIKeyRepository creates a new instance of repositories.PhoneAPIKeyRepository
 func (container *Container) PhoneAPIKeyRepository() (repository repositories.PhoneAPIKeyRepository) {
 	container.logger.Debug("creating GORM repositories.PhoneAPIKeyRepository")
@@ -1253,6 +1268,30 @@ func (container *Container) TelegramAuthHandler() (handler *handlers.TelegramAut
 func (container *Container) RegisterTelegramAuthRoutes() {
 	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.TelegramAuthHandler{}))
 	container.TelegramAuthHandler().RegisterRoutes(container.App())
+}
+
+// BulkCSVService creates a new instance of services.BulkCSVService
+func (container *Container) BulkCSVService() (service *services.BulkCSVService) {
+	container.logger.Debug(fmt.Sprintf("creating %T", service))
+	return services.NewBulkCSVService(
+		container.Logger(),
+		container.Tracer(),
+		container.BulkCSVRepository(),
+		container.PhoneService(),
+		container.UserService(),
+		container.MessageService(),
+	)
+}
+
+// BulkCSVHandler creates a new instance of handlers.BulkCSVHandler
+func (container *Container) BulkCSVHandler() (handler *handlers.BulkCSVHandler) {
+	container.logger.Debug(fmt.Sprintf("creating %T", handler))
+	return handlers.NewBulkCSVHandler(
+		container.Logger(),
+		container.Tracer(),
+		container.BulkCSVService(),
+		container.BillingService(),
+	)
 }
 
 // UserHandler creates a new instance of handlers.MessageHandler
@@ -1669,6 +1708,7 @@ func (container *Container) MessageService() (service *services.MessageService) 
 		container.EventDispatcher(),
 		container.PhoneService(),
 		container.AttachmentRepository(),
+		container.BulkCSVRepository(),
 		container.APIBaseURL(),
 	)
 }
@@ -1761,6 +1801,12 @@ func (container *Container) RegisterMessageRoutes() {
 func (container *Container) RegisterBulkMessageRoutes() {
 	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.BulkMessageHandler{}))
 	container.BulkMessageHandler().RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
+}
+
+// RegisterBulkCSVRoutes registers routes for the saved CSV library.
+func (container *Container) RegisterBulkCSVRoutes() {
+	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.BulkCSVHandler{}))
+	container.BulkCSVHandler().RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
 }
 
 // RegisterMessageThreadRoutes registers routes for the /message-threads prefix

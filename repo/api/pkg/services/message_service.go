@@ -37,6 +37,7 @@ type MessageService struct {
 	phoneService         *PhoneService
 	repository           repositories.MessageRepository
 	attachmentRepository repositories.AttachmentRepository
+	bulkCSVRepository    repositories.BulkCSVRepository
 	apiBaseURL           string
 }
 
@@ -48,6 +49,7 @@ func NewMessageService(
 	eventDispatcher *EventDispatcher,
 	phoneService *PhoneService,
 	attachmentRepository repositories.AttachmentRepository,
+	bulkCSVRepository repositories.BulkCSVRepository,
 	apiBaseURL string,
 ) (s *MessageService) {
 	return &MessageService{
@@ -57,6 +59,7 @@ func NewMessageService(
 		phoneService:         phoneService,
 		eventDispatcher:      eventDispatcher,
 		attachmentRepository: attachmentRepository,
+		bulkCSVRepository:    bulkCSVRepository,
 		apiBaseURL:           apiBaseURL,
 	}
 }
@@ -627,6 +630,21 @@ func (service *MessageService) storeReceivedMessage(ctx context.Context, params 
 	}
 
 	ctxLogger.Info(fmt.Sprintf("message saved with id [%s]", message.ID))
+
+	if service.bulkCSVRepository != nil && IsOptOutKeyword(params.Content) && strings.TrimSpace(params.Contact) != "" {
+		optOut := &entities.BulkOptOut{
+			ID:          uuid.New(),
+			UserID:      params.UserID,
+			PhoneNumber: params.Contact,
+			Reason:      strings.TrimSpace(params.Content),
+			Source:      "inbound-sms",
+			CreatedAt:   time.Now().UTC(),
+		}
+		if err := service.bulkCSVRepository.UpsertOptOut(ctx, optOut); err != nil {
+			ctxLogger.Error(stacktrace.Propagate(err, fmt.Sprintf("cannot save bulk opt-out for [%s]", params.Contact)))
+		}
+	}
+
 	return message, nil
 }
 

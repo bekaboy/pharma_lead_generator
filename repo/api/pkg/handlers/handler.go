@@ -89,6 +89,21 @@ func (h *handler) responseAccepted(c fiber.Ctx, message string) error {
 	})
 }
 
+func (h *handler) responseAcceptedWithData(c fiber.Ctx, message string, data interface{}) error {
+	return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+		"status":  "success",
+		"message": message,
+		"data":    data,
+	})
+}
+
+func (h *handler) responseConflict(c fiber.Ctx, message string) error {
+	return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+		"status":  "error",
+		"message": message,
+	})
+}
+
 func (h *handler) responseOK(c fiber.Ctx, message string, data interface{}) error {
 	return c.Status(fiber.StatusOK).JSON(fiber.Map{
 		"status":  "success",
