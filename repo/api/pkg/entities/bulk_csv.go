@@ -36,7 +36,7 @@ type BulkCSVRow struct {
 	ID                uuid.UUID         `json:"id" gorm:"type:uuid;primaryKey"`
 	FileID            uuid.UUID         `json:"file_id" gorm:"type:uuid;index:idx_bulk_csv_rows_file_position,priority:1"`
 	Position          int               `json:"position" gorm:"index:idx_bulk_csv_rows_file_position,priority:2"`
-	PhoneNumber       string            `json:"phone_number" example:"+18005550100"`
+	PhoneNumber       string            `json:"phone_number" gorm:"index:idx_bulk_csv_rows_phone" example:"+18005550100"`
 	Sender            string            `json:"sender" example:"+18005550199"`
 	ContentOverride   *string           `json:"content_override,omitempty" example:"Hello Alice"`
 	SendAt            *time.Time        `json:"send_at,omitempty"`
@@ -47,6 +47,37 @@ type BulkCSVRow struct {
 	OriginalRowNumber *int              `json:"original_row_number,omitempty"`
 	CreatedAt         time.Time         `json:"created_at"`
 	UpdatedAt         time.Time         `json:"updated_at"`
+}
+
+// BulkCSVFileSummary is the contact-library view of one saved file.
+type BulkCSVFileSummary struct {
+	ID                      uuid.UUID      `json:"id"`
+	Name                    string         `json:"name"`
+	OriginalFilename        string         `json:"original_filename"`
+	Status                  string         `json:"status"`
+	RowCount                int            `json:"row_count"`
+	ValidCount              int            `json:"valid_count"`
+	InvalidCount            int            `json:"invalid_count"`
+	UniqueCount             int            `json:"unique_count"`
+	DuplicateCount          int            `json:"duplicate_count"`
+	CrossFileDuplicateCount int            `json:"cross_file_duplicate_count"`
+	ContentOverrideCount    int            `json:"content_override_count"`
+	HasContent              bool           `json:"has_content"`
+	ContactColumn           string         `json:"contact_column"`
+	ContentColumn           string         `json:"content_column"`
+	DefaultSender           string         `json:"default_sender"`
+	ContentPreview          string         `json:"content_preview"`
+	LastSentAt              *time.Time     `json:"last_sent_at,omitempty"`
+	UpdatedAt               time.Time      `json:"updated_at"`
+	SourceHeaders           pq.StringArray `json:"-" gorm:"type:text[]"`
+	DefaultContent          string         `json:"-"`
+}
+
+// BulkCSVContactLocation identifies one row that contains a contact.
+type BulkCSVContactLocation struct {
+	FileID   uuid.UUID `json:"id"`
+	Name     string    `json:"name"`
+	Position int       `json:"position"`
 }
 
 // BulkCSVSnapshotRow is the immutable content captured when a batch is sent.

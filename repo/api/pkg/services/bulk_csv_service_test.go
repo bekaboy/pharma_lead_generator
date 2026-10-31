@@ -2,6 +2,7 @@ package services
 
 import (
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -127,4 +128,40 @@ func TestCommonContent(t *testing.T) {
 	assert.Equal(t, "hello", commonContent([]parsedCSVRow{{content: "hello"}, {content: " hello "}}))
 	assert.Empty(t, commonContent([]parsedCSVRow{{content: "hello"}, {content: "world"}}))
 	assert.Empty(t, commonContent([]parsedCSVRow{{content: ""}, {content: ""}}))
+}
+
+func TestNormalizeContactInputs(t *testing.T) {
+	unique, invalid, duplicates := normalizeContactInputs([]string{
+		"+251911234567", "0911234567", "251911234567", "+251911223344", "not-a-number",
+	})
+	require.Len(t, unique, 2)
+	assert.Equal(t, []string{"+251911234567", "+251911223344"}, unique)
+	require.Len(t, invalid, 1)
+	assert.Equal(t, "not-a-number", invalid[0].Value)
+	assert.NotEmpty(t, invalid[0].Reason)
+	assert.Equal(t, 2, duplicates)
+}
+
+func TestSummaryColumnsUsesOriginalHeaderSpelling(t *testing.T) {
+	contact, content := summaryColumns([]string{"FromPhoneNumber", "ToPhoneNumber", "Message", "Custom"})
+	assert.Equal(t, "ToPhoneNumber", contact)
+	assert.Equal(t, "Message", content)
+
+	contact, content = summaryColumns([]string{"phone", "content"})
+	assert.Equal(t, "phone", contact)
+	assert.Equal(t, "content", content)
+
+	contact, content = summaryColumns([]string{"Custom"})
+	assert.Empty(t, contact)
+	assert.Empty(t, content)
+}
+
+func TestPreviewTextIsRuneSafe(t *testing.T) {
+	assert.Equal(t, "hello", previewText("hello", 200))
+	assert.Equal(t, "abc", previewText("abcdef", 3))
+
+	value := "abc" + "é" + "def"
+	got := previewText(value, 4)
+	assert.Equal(t, "abc", got)
+	assert.True(t, utf8.ValidString(got))
 }

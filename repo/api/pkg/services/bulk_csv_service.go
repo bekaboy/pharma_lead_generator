@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/repositories"
@@ -31,6 +32,7 @@ const (
 	BulkCSVMaxSendHours    = 420
 	BulkCSVMaxApplyFiles   = 50
 	BulkCSVMaxAddRowCount  = 250
+	BulkCSVMaxCheckNumbers = 5000
 )
 
 var bulkOptOutKeywords = map[string]struct{}{
@@ -124,6 +126,56 @@ type BulkCSVApplyContentParams struct {
 type BulkCSVApplyContentResult struct {
 	Files   []*entities.BulkCSVFile `json:"files"`
 	Updated int                     `json:"updated"`
+}
+
+// BulkCSVSummary is the contact-library summary returned to the bot.
+type BulkCSVSummary struct {
+	Files               []entities.BulkCSVFileSummary `json:"files"`
+	Total               int                           `json:"total"`
+	TotalContacts       int                           `json:"total_contacts"`
+	TotalUniqueContacts int64                         `json:"total_unique_contacts"`
+	TotalInvalid        int                           `json:"total_invalid"`
+}
+
+// BulkCSVCheckParams is a list of contact numbers to look up.
+type BulkCSVCheckParams struct {
+	PhoneNumbers []string `json:"phone_numbers"`
+}
+
+// BulkCSVInvalidNumber explains why one input could not be normalized.
+type BulkCSVInvalidNumber struct {
+	Value  string `json:"value"`
+	Reason string `json:"reason"`
+}
+
+// BulkCSVContactPresent lists the files that contain one contact.
+type BulkCSVContactPresent struct {
+	PhoneNumber string                            `json:"phone_number"`
+	Files       []entities.BulkCSVContactLocation `json:"files"`
+}
+
+// BulkCSVCheckResult reports which contacts are already present.
+type BulkCSVCheckResult struct {
+	InputCount          int                     `json:"input_count"`
+	ValidCount          int                     `json:"valid_count"`
+	InvalidCount        int                     `json:"invalid_count"`
+	DuplicateInputCount int                     `json:"duplicate_input_count"`
+	Present             []BulkCSVContactPresent `json:"present"`
+	Missing             []string                `json:"missing"`
+	Invalid             []BulkCSVInvalidNumber  `json:"invalid"`
+}
+
+// BulkCSVAddRowsParams appends several recipients to one saved file.
+type BulkCSVAddRowsParams struct {
+	PhoneNumbers []string `json:"phone_numbers"`
+	Revision     uint     `json:"revision"`
+	MaxRows      int      `json:"max_rows"`
+}
+
+// BulkCSVAddRowsResult is the outcome of a bulk append.
+type BulkCSVAddRowsResult struct {
+	File       *entities.BulkCSVFile `json:"file"`
+	AddedCount int                   `json:"added_count"`
 }
 
 // BulkCSVAddRowParams adds one recipient to an existing saved file.
@@ -451,6 +503,190 @@ func (s *BulkCSVService) ApplyContent(ctx context.Context, userID entities.UserI
 		file.Revision++
 	}
 	return &BulkCSVApplyContentResult{Files: resultFiles, Updated: len(resultFiles)}, nil, nil
+}
+
+// Summary returns the user's contact library with per-file counts.
+func (s *BulkCSVService) Summary(ctx context.Context, userID entities.UserID) (*BulkCSVSummary, error) {
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+
+	files, totalUnique, err := s.repository.SummarizeFiles(ctx, userID)
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot summarize CSV files"))
+	}
+	result := &BulkCSVSummary{
+		Files:               files,
+		Total:               len(files),
+		TotalUniqueContacts: totalUnique,
+	}
+	for index := range result.Files {
+		file := &result.Files[index]
+		file.DuplicateCount = file.RowCount - file.UniqueCount
+		file.HasContent = strings.TrimSpace(file.DefaultContent) != "" || file.ContentOverrideCount > 0
+		file.ContactColumn, file.ContentColumn = summaryColumns(file.SourceHeaders)
+		file.ContentPreview = previewText(file.DefaultContent, 200)
+		result.TotalContacts += file.RowCount
+		result.TotalInvalid += file.InvalidCount
+	}
+	return result, nil
+}
+
+// CheckContacts reports which normalized numbers already exist in the library.
+func (s *BulkCSVService) CheckContacts(ctx context.Context, userID entities.UserID, params BulkCSVCheckParams) (*BulkCSVCheckResult, url.Values, error) {
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+
+	validationErrors := url.Values{}
+	if len(params.PhoneNumbers) == 0 {
+		validationErrors.Add("phone_numbers", "Enter at least one phone number.")
+		return nil, validationErrors, nil
+	}
+	if len(params.PhoneNumbers) > BulkCSVMaxCheckNumbers {
+		validationErrors.Add("phone_numbers", fmt.Sprintf("Check at most %d phone numbers at a time.", BulkCSVMaxCheckNumbers))
+		return nil, validationErrors, nil
+	}
+
+	unique, invalid, duplicates := normalizeContactInputs(params.PhoneNumbers)
+	result := &BulkCSVCheckResult{
+		InputCount:          len(params.PhoneNumbers),
+		ValidCount:          len(unique),
+		InvalidCount:        len(invalid),
+		DuplicateInputCount: duplicates,
+		Present:             make([]BulkCSVContactPresent, 0),
+		Missing:             make([]string, 0),
+		Invalid:             invalid,
+	}
+	locations, err := s.repository.ContactLocations(ctx, userID, unique)
+	if err != nil {
+		return nil, nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot look up contact locations"))
+	}
+	for _, number := range unique {
+		files := locations[number]
+		if len(files) == 0 {
+			result.Missing = append(result.Missing, number)
+			continue
+		}
+		result.Present = append(result.Present, BulkCSVContactPresent{PhoneNumber: number, Files: files})
+	}
+	return result, nil, nil
+}
+
+// AddRows appends contacts to a saved file without revalidating existing invalid rows.
+func (s *BulkCSVService) AddRows(ctx context.Context, userID entities.UserID, fileID uuid.UUID, params BulkCSVAddRowsParams) (*BulkCSVAddRowsResult, url.Values, error) {
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+
+	validationErrors := url.Values{}
+	if len(params.PhoneNumbers) == 0 {
+		validationErrors.Add("phone_numbers", "Add at least one phone number.")
+		return nil, validationErrors, nil
+	}
+	if len(params.PhoneNumbers) > BulkCSVMaxAddRowCount {
+		validationErrors.Add("phone_numbers", fmt.Sprintf("Add at most %d phone numbers at a time.", BulkCSVMaxAddRowCount))
+		return nil, validationErrors, nil
+	}
+	maxRows := params.MaxRows
+	if maxRows == 0 {
+		maxRows = BulkCSVMaxRows
+	}
+	if maxRows < 1 || maxRows > BulkCSVMaxRows {
+		validationErrors.Add("max_rows", fmt.Sprintf("max_rows must be between 1 and %d.", BulkCSVMaxRows))
+		return nil, validationErrors, nil
+	}
+
+	unique, invalid, duplicates := normalizeContactInputs(params.PhoneNumbers)
+	if len(invalid) > 0 {
+		for _, item := range invalid {
+			validationErrors.Add("phone_numbers", fmt.Sprintf("%s: %s", item.Value, item.Reason))
+		}
+		return nil, validationErrors, nil
+	}
+	if duplicates > 0 {
+		validationErrors.Add("phone_numbers", "Remove duplicate phone numbers before adding contacts.")
+		return nil, validationErrors, nil
+	}
+
+	user, err := s.userService.GetByID(ctx, userID)
+	if err != nil {
+		return nil, nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load user [%s]", userID))
+	}
+	file, err := s.repository.LoadFile(ctx, userID, fileID, true)
+	if err != nil {
+		return nil, nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load CSV file [%s]", fileID))
+	}
+	if params.Revision == 0 {
+		validationErrors.Add("revision", "The revision field is required.")
+		return nil, validationErrors, nil
+	}
+	if params.Revision != file.Revision {
+		return nil, nil, stacktrace.NewErrorWithCode(repositories.ErrCodeConflict, "CSV file [%s] has been modified", fileID)
+	}
+	if strings.TrimSpace(file.DefaultSender) == "" {
+		validationErrors.Add("rows", "This CSV file needs a sender before contacts can be added.")
+	}
+	if strings.TrimSpace(file.DefaultContent) == "" {
+		validationErrors.Add("rows", "This CSV file needs message content before contacts can be added.")
+	}
+	if len(file.Rows)+len(unique) > maxRows {
+		validationErrors.Add("rows", fmt.Sprintf("Adding these contacts would exceed the %d-row limit.", maxRows))
+	}
+	if len(validationErrors) > 0 {
+		return nil, validationErrors, nil
+	}
+
+	now := time.Now().UTC()
+	rows := make([]*entities.BulkCSVRow, 0, len(file.Rows)+len(unique))
+	originalErrors := make([]string, len(file.Rows))
+	for index := range file.Rows {
+		existing := file.Rows[index]
+		originalErrors[index] = existing.ValidationError
+		rows = append(rows, &existing)
+	}
+	newRows := make([]*entities.BulkCSVRow, 0, len(unique))
+	for index, number := range unique {
+		row := newBulkCSVRow(file.ID, len(file.Rows)+index, parsedCSVRow{
+			phoneNumber:       number,
+			sender:            file.DefaultSender,
+			originalRowNumber: len(file.Rows) + index + 1,
+		}, file.DefaultSender, nil, user.Location())
+		row.IsNew = true
+		rows = append(rows, row)
+		newRows = append(newRows, row)
+	}
+
+	warnings, err := s.validateRows(ctx, userID, file, rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	for index := range file.Rows {
+		rows[index].ValidationError = originalErrors[index]
+	}
+
+	rowErrors := url.Values{}
+	for _, row := range newRows {
+		if row.ValidationError != "" {
+			rowErrors.Add("rows", fmt.Sprintf("Row %d: %s", row.Position+1, row.ValidationError))
+		}
+	}
+	if len(rowErrors) == 0 {
+		for _, message := range recipientConflictMessages(newRows) {
+			rowErrors.Add("rows", message)
+		}
+	}
+	if len(rowErrors) > 0 {
+		return nil, rowErrors, nil
+	}
+
+	file.UpdatedAt = now
+	file.Warnings = pq.StringArray(warnings)
+	setBulkCSVCounts(file, rows)
+	file.Status = entities.BulkCSVStatusDraft
+	if err = s.repository.UpdateFile(ctx, file, rows, params.Revision); err != nil {
+		return nil, nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot append contacts to CSV file [%s]", fileID))
+	}
+	file.Revision++
+	file.Rows = nil
+	return &BulkCSVAddRowsResult{File: file, AddedCount: len(newRows)}, nil, nil
 }
 
 // AddRow appends one recipient to an existing saved file.
@@ -1153,6 +1389,55 @@ func parseBulkCSV(content []byte) ([]string, []parsedCSVRow, error) {
 		rows = append(rows, parsed)
 	}
 	return header, rows, nil
+}
+
+func normalizeContactInputs(raw []string) ([]string, []BulkCSVInvalidNumber, int) {
+	unique := make([]string, 0, len(raw))
+	invalid := make([]BulkCSVInvalidNumber, 0)
+	seen := make(map[string]bool, len(raw))
+	duplicates := 0
+	for _, value := range raw {
+		number, err := normalizePhoneNumber(value)
+		if err != nil {
+			invalid = append(invalid, BulkCSVInvalidNumber{Value: strings.TrimSpace(value), Reason: err.Error()})
+			continue
+		}
+		if seen[number] {
+			duplicates++
+			continue
+		}
+		seen[number] = true
+		unique = append(unique, number)
+	}
+	return unique, invalid, duplicates
+}
+
+func summaryColumns(headers []string) (string, string) {
+	var contactColumn, contentColumn string
+	for _, header := range headers {
+		switch canonicalCSVHeader(header) {
+		case "phone":
+			if contactColumn == "" {
+				contactColumn = strings.TrimSpace(header)
+			}
+		case "content":
+			if contentColumn == "" {
+				contentColumn = strings.TrimSpace(header)
+			}
+		}
+	}
+	return contactColumn, contentColumn
+}
+
+func previewText(value string, maxBytes int) string {
+	if maxBytes <= 0 || len(value) <= maxBytes {
+		return value
+	}
+	cut := value[:maxBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut
 }
 
 func canonicalCSVHeader(header string) string {

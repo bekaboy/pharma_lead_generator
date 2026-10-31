@@ -31,6 +31,8 @@ type BulkCSVContentFile struct {
 type BulkCSVRepository interface {
 	CreateFile(ctx context.Context, file *entities.BulkCSVFile, rows []*entities.BulkCSVRow) error
 	IndexFiles(ctx context.Context, userID entities.UserID, limit int, offset int) ([]entities.BulkCSVFile, int64, error)
+	SummarizeFiles(ctx context.Context, userID entities.UserID) ([]entities.BulkCSVFileSummary, int64, error)
+	ContactLocations(ctx context.Context, userID entities.UserID, phoneNumbers []string) (map[string][]entities.BulkCSVContactLocation, error)
 	LoadFile(ctx context.Context, userID entities.UserID, fileID uuid.UUID, withRows bool) (*entities.BulkCSVFile, error)
 	UpdateFile(ctx context.Context, file *entities.BulkCSVFile, rows []*entities.BulkCSVRow, expectedRevision uint) error
 	ApplyContentToFiles(ctx context.Context, userID entities.UserID, files []BulkCSVContentFile) error
@@ -180,6 +182,104 @@ func (r *gormBulkCSVRepository) IndexFiles(ctx context.Context, userID entities.
 		return nil, 0, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot index bulk CSV files for user [%s]", userID))
 	}
 	return files, total, nil
+}
+
+func (r *gormBulkCSVRepository) SummarizeFiles(ctx context.Context, userID entities.UserID) ([]entities.BulkCSVFileSummary, int64, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	summaries := make([]entities.BulkCSVFileSummary, 0)
+	err := r.db.WithContext(ctx).Raw(`
+		WITH file_rows AS (
+			SELECT f.id, f.name, f.original_filename, f.status, f.default_sender,
+			       f.default_content, f.source_headers, f.last_sent_at, f.updated_at,
+			       COUNT(r.id) AS row_count,
+			       COUNT(r.id) FILTER (WHERE r.validation_error = '') AS valid_count,
+			       COUNT(r.id) FILTER (WHERE r.validation_error <> '') AS invalid_count,
+			       COUNT(DISTINCT NULLIF(r.phone_number, '')) AS unique_count,
+			       COUNT(r.id) FILTER (WHERE r.content_override IS NOT NULL AND r.content_override <> '') AS content_override_count
+			  FROM bulk_csv_files f
+			  LEFT JOIN bulk_csv_rows r ON r.file_id = f.id
+			 WHERE f.user_id = ? AND f.deleted_at IS NULL
+			 GROUP BY f.id
+		),
+		cross_file_duplicates AS (
+			SELECT r.file_id, COUNT(*) AS cross_file_duplicate_count
+			  FROM bulk_csv_rows r
+			  JOIN bulk_csv_files f ON f.id = r.file_id AND f.user_id = ? AND f.deleted_at IS NULL
+			 WHERE r.phone_number <> ''
+			   AND EXISTS (
+			     SELECT 1
+			       FROM bulk_csv_rows other_row
+			       JOIN bulk_csv_files other_file ON other_file.id = other_row.file_id
+			      WHERE other_file.user_id = ?
+			        AND other_file.deleted_at IS NULL
+			        AND other_row.file_id <> r.file_id
+			        AND other_row.phone_number = r.phone_number
+			   )
+			 GROUP BY r.file_id
+		)
+		SELECT f.id, f.name, f.original_filename, f.status, f.row_count, f.valid_count,
+		       f.invalid_count, f.unique_count,
+		       COALESCE(d.cross_file_duplicate_count, 0) AS cross_file_duplicate_count,
+		       f.content_override_count, f.default_sender, f.source_headers,
+		       f.default_content, f.last_sent_at, f.updated_at
+		  FROM file_rows f
+		  LEFT JOIN cross_file_duplicates d ON d.file_id = f.id
+		 ORDER BY f.updated_at DESC
+	`, userID, userID, userID).Scan(&summaries).Error
+	if err != nil {
+		return nil, 0, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot summarize bulk CSV files for user [%s]", userID))
+	}
+
+	var totalUnique int64
+	err = r.db.WithContext(ctx).Raw(`
+		SELECT COUNT(DISTINCT NULLIF(r.phone_number, ''))
+		  FROM bulk_csv_rows r
+		  JOIN bulk_csv_files f ON f.id = r.file_id
+		 WHERE f.user_id = ? AND f.deleted_at IS NULL
+	`, userID).Scan(&totalUnique).Error
+	if err != nil {
+		return nil, 0, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot count unique contacts for user [%s]", userID))
+	}
+	return summaries, totalUnique, nil
+}
+
+func (r *gormBulkCSVRepository) ContactLocations(ctx context.Context, userID entities.UserID, phoneNumbers []string) (map[string][]entities.BulkCSVContactLocation, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	locations := make(map[string][]entities.BulkCSVContactLocation, len(phoneNumbers))
+	if len(phoneNumbers) == 0 {
+		return locations, nil
+	}
+	type locationRow struct {
+		PhoneNumber string
+		FileID      uuid.UUID
+		Name        string
+		Position    int
+		UpdatedAt   time.Time
+	}
+	rows := make([]locationRow, 0)
+	err := r.db.WithContext(ctx).Raw(`
+		SELECT DISTINCT r.phone_number, f.id AS file_id, f.name, r.position, f.updated_at
+		  FROM bulk_csv_rows r
+		  JOIN bulk_csv_files f ON f.id = r.file_id
+		 WHERE f.user_id = ? AND f.deleted_at IS NULL
+		   AND r.phone_number IN ?
+		 ORDER BY f.updated_at DESC, r.position ASC
+	`, userID, phoneNumbers).Scan(&rows).Error
+	if err != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot find contact locations for user [%s]", userID))
+	}
+	for _, row := range rows {
+		locations[row.PhoneNumber] = append(locations[row.PhoneNumber], entities.BulkCSVContactLocation{
+			FileID:   row.FileID,
+			Name:     row.Name,
+			Position: row.Position + 1,
+		})
+	}
+	return locations, nil
 }
 
 func (r *gormBulkCSVRepository) LoadFile(ctx context.Context, userID entities.UserID, fileID uuid.UUID, withRows bool) (*entities.BulkCSVFile, error) {

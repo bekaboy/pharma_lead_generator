@@ -47,8 +47,11 @@ func (h *BulkCSVHandler) RegisterRoutes(router fiber.Router, middlewares ...fibe
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-files", middlewares, h.Index)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-files", middlewares, h.Import)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-files/apply-content", middlewares, h.ApplyContent)
+	h.register(router, fiber.MethodGet, "/v1/bulk-csv-files/summary", middlewares, h.Summary)
+	h.register(router, fiber.MethodPost, "/v1/bulk-csv-files/contacts/check", middlewares, h.CheckContacts)
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-files/:fileID", middlewares, h.Get)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-files/:fileID/rows", middlewares, h.AddRow)
+	h.register(router, fiber.MethodPost, "/v1/bulk-csv-files/:fileID/rows/bulk", middlewares, h.AddRows)
 	h.register(router, fiber.MethodPut, "/v1/bulk-csv-files/:fileID", middlewares, h.Update)
 	h.register(router, fiber.MethodDelete, "/v1/bulk-csv-files/:fileID", middlewares, h.Delete)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-files/:fileID/duplicate", middlewares, h.Duplicate)
@@ -145,6 +148,41 @@ func (h *BulkCSVHandler) Import(c fiber.Ctx) error {
 		message = fmt.Sprintf("%s with %d needing attention", message, result.InvalidCount)
 	}
 	return h.responseCreated(c, message, result)
+}
+
+// Summary returns the contact-library summary for the authenticated user.
+func (h *BulkCSVHandler) Summary(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	summary, err := h.service.Summary(ctx, h.userIDFomContext(c))
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot summarize CSV files"))
+		return h.responseInternalServerError(c)
+	}
+	return h.responseOK(c, fmt.Sprintf("fetched %d CSV %s", summary.Total, h.pluralize("file", summary.Total)), summary)
+}
+
+// CheckContacts reports which contacts already exist in the library.
+func (h *BulkCSVHandler) CheckContacts(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	var request requests.BulkCSVContactCheck
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagate(err, "cannot bind contact check"))
+		return h.responseBadRequest(c, err)
+	}
+	result, validationErrors, err := h.service.CheckContacts(ctx, h.userIDFomContext(c), services.BulkCSVCheckParams{
+		PhoneNumbers: request.PhoneNumbers,
+	})
+	if err != nil {
+		return h.handleServiceError(c, ctxLogger, err, "cannot check contacts")
+	}
+	if len(validationErrors) > 0 {
+		return h.responseUnprocessableEntity(c, validationErrors, "validation errors while checking contacts")
+	}
+	return h.responseOK(c, fmt.Sprintf("checked %d phone numbers", result.InputCount), result)
 }
 
 // Get returns one saved CSV file with its rows.
@@ -244,6 +282,34 @@ func (h *BulkCSVHandler) AddRow(c fiber.Ctx) error {
 		return h.responseUnprocessableEntity(c, validationErrors, "validation errors while adding recipient")
 	}
 	return h.responseCreated(c, "recipient added successfully", result)
+}
+
+// AddRows appends several recipients to a saved CSV file.
+func (h *BulkCSVHandler) AddRows(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	fileID, ok := h.fileID(c)
+	if !ok {
+		return h.responseBadRequest(c, fmt.Errorf("invalid file ID"))
+	}
+	var request requests.BulkCSVAddRows
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagate(err, "cannot bind bulk CSV add rows"))
+		return h.responseBadRequest(c, err)
+	}
+	result, validationErrors, err := h.service.AddRows(ctx, h.userIDFomContext(c), fileID, services.BulkCSVAddRowsParams{
+		PhoneNumbers: request.PhoneNumbers,
+		Revision:     request.Revision,
+		MaxRows:      request.MaxRows,
+	})
+	if err != nil {
+		return h.handleServiceError(c, ctxLogger, err, "cannot append CSV recipients")
+	}
+	if len(validationErrors) > 0 {
+		return h.responseUnprocessableEntity(c, validationErrors, "validation errors while appending recipients")
+	}
+	return h.responseCreated(c, fmt.Sprintf("added %d recipients", result.AddedCount), result)
 }
 
 // Delete removes a saved CSV file.

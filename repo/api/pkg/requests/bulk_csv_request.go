@@ -36,3 +36,15 @@ type BulkCSVAddRow struct {
 	Sender      string `json:"sender"`
 	Revision    uint   `json:"revision"`
 }
+
+// BulkCSVContactCheck is a list of phone numbers to look up.
+type BulkCSVContactCheck struct {
+	PhoneNumbers []string `json:"phone_numbers"`
+}
+
+// BulkCSVAddRows appends several recipients to a saved file.
+type BulkCSVAddRows struct {
+	PhoneNumbers []string `json:"phone_numbers"`
+	Revision     uint     `json:"revision"`
+	MaxRows      int      `json:"max_rows"`
+}
