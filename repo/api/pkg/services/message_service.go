@@ -324,7 +324,7 @@ func (service *MessageService) StoreEvent(ctx context.Context, message *entities
 type MessageReceiveParams struct {
 	Contact     string
 	UserID      entities.UserID
-	Owner       phonenumbers.PhoneNumber
+	Owner       *phonenumbers.PhoneNumber
 	Content     string
 	SIM         entities.SIM
 	Timestamp   time.Time
@@ -353,7 +353,7 @@ func (service *MessageService) ReceiveMessage(ctx context.Context, params *Messa
 		MessageID:   messageID,
 		UserID:      params.UserID,
 		Encrypted:   params.Encrypted,
-		Owner:       phonenumbers.Format(&params.Owner, phonenumbers.E164),
+		Owner:       phonenumbers.Format(params.Owner, phonenumbers.E164),
 		Contact:     params.Contact,
 		Timestamp:   params.Timestamp,
 		Content:     params.Content,
