@@ -1054,7 +1054,7 @@ func (s *BulkCSVService) Send(ctx context.Context, userID entities.UserID, fileI
 			})
 			if sendErr != nil {
 				failed.Add(1)
-				ctxLogger.Error(stacktrace.Propagate(sendErr, fmt.Sprintf("cannot send CSV row [%d] to [%s]", row.Position+1, row.PhoneNumber)))
+				ctxLogger.Error(stacktrace.Propagate(sendErr, "cannot send CSV row [%d] to [%s]", row.Position+1, row.PhoneNumber))
 				return
 			}
 			if row.SendAt != nil {

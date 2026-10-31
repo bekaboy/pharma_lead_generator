@@ -525,7 +525,7 @@ func (h *BulkCSVHandler) handleServiceError(c fiber.Ctx, ctxLogger telemetry.Log
 			"rows": {"Recipient ownership is out of date or the number is already used by another saved CSV file. Reload and try again."},
 		}, "duplicate recipient")
 	default:
-		ctxLogger.Error(stacktrace.Propagate(err, message))
+		ctxLogger.Error(stacktrace.Propagate(err, "%s", message))
 		return h.responseInternalServerError(c)
 	}
 }
