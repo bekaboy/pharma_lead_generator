@@ -2,8 +2,11 @@ package handlers
 
 import (
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +28,7 @@ type BulkMessageHandler struct {
 	validator      *validators.BulkMessageHandlerValidator
 	messageService *services.MessageService
 	billingService *services.BillingService
+	bulkCSVService *services.BulkCSVService
 }
 
 // NewBulkMessageHandler creates a new BulkMessageHandler
@@ -34,6 +38,7 @@ func NewBulkMessageHandler(
 	validator *validators.BulkMessageHandlerValidator,
 	billingService *services.BillingService,
 	messageService *services.MessageService,
+	bulkCSVService *services.BulkCSVService,
 ) (h *BulkMessageHandler) {
 	return &BulkMessageHandler{
 		logger:         logger.WithService(fmt.Sprintf("%T", h)),
@@ -41,6 +46,7 @@ func NewBulkMessageHandler(
 		validator:      validator,
 		messageService: messageService,
 		billingService: billingService,
+		bulkCSVService: bulkCSVService,
 	}
 }
 
@@ -107,8 +113,30 @@ func (h *BulkMessageHandler) Store(c fiber.Ctx) error {
 		return h.responseUnprocessableEntity(c, validationErrors, "validation errors while sending bulk SMS")
 	}
 
-	if msg := h.billingService.IsEntitledWithCount(ctx, h.userIDFomContext(c), uint(len(messages))); msg != nil {
-		ctxLogger.Warn(stacktrace.NewError(fmt.Sprintf("user with ID [%s] is not entitled to send [%d] messages", h.userIDFomContext(c), len(messages))))
+	phoneNumbers := make([]string, 0, len(messages))
+	for _, message := range messages {
+		phoneNumbers = append(phoneNumbers, message.ToPhoneNumber)
+	}
+
+	guard, err := h.bulkCSVService.GuardLegacyRecipients(ctx, h.userIDFomContext(c), phoneNumbers)
+	if err != nil {
+		msg := fmt.Sprintf("cannot check opt-outs and saved recipients for bulk upload [%s] for [%s]", file.Filename, h.userIDFomContext(c))
+		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		return h.responseInternalServerError(c)
+	}
+	if errors := legacyClaimError(guard); errors != nil {
+		return h.responseUnprocessableEntity(c, errors, "recipients are already claimed by a saved bulk file")
+	}
+
+	sendable := filterLegacyRecipients(messages, guard)
+	if len(sendable) == 0 {
+		errors := url.Values{}
+		errors.Add("document", "Every recipient in this file has opted out of bulk messages.")
+		return h.responseUnprocessableEntity(c, errors, "all recipients have opted out of bulk messages")
+	}
+
+	if msg := h.billingService.IsEntitledWithCount(ctx, h.userIDFomContext(c), uint(len(sendable))); msg != nil {
+		ctxLogger.Warn(stacktrace.NewError(fmt.Sprintf("user with ID [%s] is not entitled to send [%d] messages", h.userIDFomContext(c), len(sendable))))
 		return h.responsePaymentRequired(c, *msg)
 	}
 
@@ -119,7 +147,7 @@ func (h *BulkMessageHandler) Store(c fiber.Ctx) error {
 	// Compute per-phone index for rate-based dispatch delay
 	phoneIndexCounter := make(map[string]int)
 
-	for _, message := range messages {
+	for _, message := range sendable {
 		wg.Add(1)
 		var perPhoneIndex int
 		if message.GetSendTime(userLocation) == nil {
@@ -129,25 +157,89 @@ func (h *BulkMessageHandler) Store(c fiber.Ctx) error {
 
 		go func(message *requests.BulkMessage, index int) {
 			count.Add(1)
-			_, err = h.messageService.SendMessage(
+			_, sendErr := h.messageService.SendMessage(
 				ctx,
 				message.ToMessageSendParams(h.userIDFomContext(c), requestID, c.OriginalURL(), index, userLocation),
 			)
-			if err != nil {
+			if sendErr != nil {
 				count.Add(-1)
 				msg := fmt.Sprintf("cannot send message with payload [%s] at index [%d]", spew.Sdump(message), index)
-				ctxLogger.Error(stacktrace.Propagate(err, msg))
+				ctxLogger.Error(stacktrace.Propagate(sendErr, msg))
 			}
 			wg.Done()
 		}(message, perPhoneIndex)
 	}
 
 	wg.Wait()
-	return h.responseAccepted(c, fmt.Sprintf("Added %d out of %d messages to the queue", count.Load(), len(messages)))
+
+	responseMessage := fmt.Sprintf("Added %d out of %d messages to the queue", count.Load(), len(messages))
+	if len(guard.Suppressed) > 0 {
+		verb := "were"
+		if len(guard.Suppressed) == 1 {
+			verb = "was"
+		}
+		responseMessage = fmt.Sprintf(
+			"%s. %d opted-out %s %s skipped",
+			responseMessage,
+			len(guard.Suppressed),
+			h.pluralize("recipient", len(guard.Suppressed)),
+			verb,
+		)
+	}
+	return h.responseAccepted(c, responseMessage)
 }
 
 func (h *BulkMessageHandler) generateRequestID(filename string) string {
 	return fmt.Sprintf("bulk-%s-%s", encodeBase62(time.Now().UnixMilli()), truncateFilename(sanitizeFilename(filename), 32))
+}
+
+// filterLegacyRecipients removes messages whose recipient opted out of bulk
+// messages. It returns the messages that may be sent in their original order.
+func filterLegacyRecipients(messages []*requests.BulkMessage, guard *services.BulkRecipientGuard) []*requests.BulkMessage {
+	suppressed := make(map[string]bool, len(guard.Suppressed))
+	for _, number := range guard.Suppressed {
+		suppressed[number] = true
+	}
+
+	sendable := make([]*requests.BulkMessage, 0, len(messages))
+	for _, message := range messages {
+		if suppressed[message.ToPhoneNumber] {
+			continue
+		}
+		sendable = append(sendable, message)
+	}
+	return sendable
+}
+
+// legacyClaimError returns a validation error when any uploaded recipient is
+// already owned by a saved bulk file. A claimed number cannot be sent from the
+// legacy path because the saved file owns it.
+func legacyClaimError(guard *services.BulkRecipientGuard) url.Values {
+	if len(guard.Claimed) == 0 {
+		return nil
+	}
+
+	claimed := make([]string, 0, len(guard.Claimed))
+	fileNames := make(map[string]bool, len(guard.Claimed))
+	for number, name := range guard.Claimed {
+		claimed = append(claimed, number)
+		fileNames[name] = true
+	}
+	sort.Strings(claimed)
+
+	names := make([]string, 0, len(fileNames))
+	for name := range fileNames {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	errors := url.Values{}
+	errors.Add("document", fmt.Sprintf(
+		"These recipients are already saved in [%s]: %s. Remove them from the uploaded file or delete the saved file before sending.",
+		strings.Join(names, ", "),
+		strings.Join(claimed, ", "),
+	))
+	return errors
 }
 
 func sanitizeFilename(filename string) string {

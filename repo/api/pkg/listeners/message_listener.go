@@ -192,27 +192,19 @@ func (listener *MessageListener) onMessageNotificationSent(ctx context.Context, 
 		return listener.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 
-	checkParams := services.MessageScheduleExpirationParams{
-		MessageID:                 payload.MessageID,
-		UserID:                    payload.UserID,
-		NotificationSentAt:        payload.NotificationSentAt,
-		PhoneID:                   payload.PhoneID,
-		Source:                    event.Source(),
-		MessageExpirationDuration: payload.MessageExpirationDuration,
-	}
-	if err := listener.service.ScheduleExpirationCheck(ctx, checkParams); err != nil {
-		msg := fmt.Sprintf("cannot exchedule expiration check for  ID [%s] and userID [%s]", checkParams.MessageID, checkParams.UserID)
-		return listener.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
-	}
-
 	handleParams := services.HandleMessageParams{
 		ID:        payload.MessageID,
 		UserID:    payload.UserID,
 		Source:    event.Source(),
 		Timestamp: payload.NotificationSentAt,
 	}
+	if payload.MessageExpirationDuration > 0 {
+		expiresAt := payload.NotificationSentAt.Add(payload.MessageExpirationDuration)
+		handleParams.ExpiresAt = &expiresAt
+	}
+
 	if err := listener.service.HandleMessageNotificationSent(ctx, handleParams); err != nil {
-		msg := fmt.Sprintf("cannot handle event [%s] for message [%s] and userID [%s]", event.Type(), checkParams.MessageID, checkParams.UserID)
+		msg := fmt.Sprintf("cannot handle event [%s] for message [%s] and userID [%s]", event.Type(), payload.MessageID, payload.UserID)
 		return listener.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 

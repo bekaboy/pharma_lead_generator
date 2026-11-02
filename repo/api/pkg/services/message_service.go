@@ -38,6 +38,7 @@ type MessageService struct {
 	repository           repositories.MessageRepository
 	attachmentRepository repositories.AttachmentRepository
 	bulkCSVRepository    repositories.BulkCSVRepository
+	notificationService  *PhoneNotificationService
 	apiBaseURL           string
 }
 
@@ -50,6 +51,7 @@ func NewMessageService(
 	phoneService *PhoneService,
 	attachmentRepository repositories.AttachmentRepository,
 	bulkCSVRepository repositories.BulkCSVRepository,
+	notificationService *PhoneNotificationService,
 	apiBaseURL string,
 ) (s *MessageService) {
 	return &MessageService{
@@ -60,6 +62,7 @@ func NewMessageService(
 		eventDispatcher:      eventDispatcher,
 		attachmentRepository: attachmentRepository,
 		bulkCSVRepository:    bulkCSVRepository,
+		notificationService:  notificationService,
 		apiBaseURL:           apiBaseURL,
 	}
 }
@@ -480,6 +483,9 @@ type MessageSendParams struct {
 	UserID            entities.UserID
 	RequestReceivedAt time.Time
 	Index             int
+	// MessageID is optional. When set, it makes the send idempotent for callers
+	// that can derive a stable ID from their own durable work item.
+	MessageID uuid.UUID
 }
 
 // SendMessage a new message
@@ -489,10 +495,15 @@ func (service *MessageService) SendMessage(ctx context.Context, params MessageSe
 
 	ctxLogger := service.tracer.CtxLogger(service.logger, span)
 
-	sendAttempts, sim, messagesPerMinute := service.phoneSettings(ctx, params.UserID, phonenumbers.Format(params.Owner, phonenumbers.E164))
+	sendAttempts, sim, _ := service.phoneSettings(ctx, params.UserID, phonenumbers.Format(params.Owner, phonenumbers.E164))
+
+	messageID := params.MessageID
+	if messageID == uuid.Nil {
+		messageID = uuid.New()
+	}
 
 	eventPayload := events.MessageAPISentPayload{
-		MessageID:         uuid.New(),
+		MessageID:         messageID,
 		UserID:            params.UserID,
 		Encrypted:         params.Encrypted,
 		MaxSendAttempts:   sendAttempts,
@@ -520,14 +531,129 @@ func (service *MessageService) SendMessage(ctx context.Context, params MessageSe
 		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 
-	timeout := service.getSendDelay(ctxLogger, eventPayload, params, messagesPerMinute)
-	if _, err = service.eventDispatcher.DispatchWithTimeout(ctx, event, timeout); err != nil {
+	if err = service.eventDispatcher.DispatchSync(ctx, event); err != nil {
 		msg := fmt.Sprintf("cannot dispatch event type [%s] and id [%s]", event.Type(), event.ID())
 		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 
-	ctxLogger.Info(fmt.Sprintf("[%s] event with ID [%s] dispatched succesfully for message [%s] with user [%s] and delay [%s]", event.Type(), event.ID(), eventPayload.MessageID, eventPayload.UserID, timeout))
+	ctxLogger.Info(fmt.Sprintf("[%s] event with ID [%s] dispatched succesfully for message [%s] with user [%s]", event.Type(), event.ID(), eventPayload.MessageID, eventPayload.UserID))
 	return message, err
+}
+
+// SendMessageIdempotent sends a message unless the supplied MessageID already exists.
+// It is used by durable workers that may retry after a crash between storing the
+// message and recording the result of the send.
+func (service *MessageService) SendMessageIdempotent(ctx context.Context, params MessageSendParams) (*entities.Message, error) {
+	if params.MessageID != uuid.Nil {
+		message, err := service.repository.Load(ctx, params.UserID, params.MessageID)
+		if err == nil {
+			return message, nil
+		}
+		if stacktrace.GetCode(err) != repositories.ErrCodeNotFound {
+			return nil, err
+		}
+	}
+
+	message, err := service.SendMessage(ctx, params)
+	if err == nil {
+		return message, nil
+	}
+
+	// The message may have been stored before a later step (such as notification
+	// scheduling) failed. Treat the stored message as the successful result and
+	// let the notification recovery worker repair any missing notification.
+	if params.MessageID != uuid.Nil {
+		existing, loadErr := service.repository.Load(ctx, params.UserID, params.MessageID)
+		if loadErr == nil {
+			return existing, nil
+		}
+	}
+
+	return nil, err
+}
+
+// CancelMessage cancels a message that has not been handed to a phone yet.
+func (service *MessageService) CancelMessage(ctx context.Context, userID entities.UserID, messageID uuid.UUID, source string) error {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	ctxLogger := service.tracer.CtxLogger(service.logger, span)
+
+	message, err := service.repository.Load(ctx, userID, messageID)
+	if err != nil {
+		msg := fmt.Sprintf("cannot find message with id [%s]", messageID)
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	if message.IsCancelled() {
+		return nil
+	}
+	if !message.IsPending() && !message.IsScheduled() {
+		msg := fmt.Sprintf("message [%s] has status [%s] and cannot be cancelled", messageID, message.Status)
+		return service.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(repositories.ErrCodeConflict, msg))
+	}
+
+	cancelled, err := service.repository.Cancel(ctx, userID, messageID, time.Now().UTC())
+	if err != nil {
+		msg := fmt.Sprintf("cannot cancel message with id [%s]", messageID)
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	if !cancelled {
+		msg := fmt.Sprintf("message [%s] can no longer be cancelled", messageID)
+		return service.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(repositories.ErrCodeConflict, msg))
+	}
+
+	if service.notificationService != nil {
+		if err = service.notificationService.CancelByMessageID(ctx, userID, messageID, fmt.Sprintf("message cancelled by [%s]", source)); err != nil {
+			ctxLogger.Error(err)
+		}
+	}
+
+	ctxLogger.Info(fmt.Sprintf("message [%s] cancelled by [%s]", messageID, source))
+	return nil
+}
+
+// RequeueMessage dispatches the message.api.sent event for an existing message.
+// It is used by the recovery worker when a message has no notification at all.
+func (service *MessageService) RequeueMessage(ctx context.Context, message *entities.Message, source string) error {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	ctxLogger := service.tracer.CtxLogger(service.logger, span)
+
+	sendAttempts := message.MaxSendAttempts
+	if sendAttempts == 0 {
+		sendAttempts = 2
+	}
+
+	eventPayload := events.MessageAPISentPayload{
+		MessageID:         message.ID,
+		UserID:            message.UserID,
+		Encrypted:         message.Encrypted,
+		MaxSendAttempts:   sendAttempts,
+		RequestID:         message.RequestID,
+		Owner:             message.Owner,
+		Contact:           message.Contact,
+		RequestReceivedAt: message.RequestReceivedAt,
+		Content:           message.Content,
+		Attachments:       []string(message.Attachments),
+		ScheduledSendTime: message.ScheduledSendTime,
+		ExactSendTime:     message.ScheduledSendTime != nil,
+		SIM:               message.SIM,
+	}
+
+	event, err := service.createMessageAPISentEvent(source, eventPayload)
+	if err != nil {
+		msg := fmt.Sprintf("cannot create %T from payload with message id [%s]", event, eventPayload.MessageID)
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	if err = service.eventDispatcher.DispatchSync(ctx, event); err != nil {
+		msg := fmt.Sprintf("cannot dispatch event type [%s] and id [%s]", event.Type(), event.ID())
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	ctxLogger.Info(fmt.Sprintf("[%s] event with ID [%s] requeued for message [%s] with user [%s]", event.Type(), event.ID(), eventPayload.MessageID, eventPayload.UserID))
+	return nil
 }
 
 // MissedCallParams parameters for sending a new message
@@ -703,6 +829,7 @@ type HandleMessageParams struct {
 	Source    string
 	UserID    entities.UserID
 	Timestamp time.Time
+	ExpiresAt *time.Time
 }
 
 // HandleMessageSending handles when a message is being sent
@@ -749,6 +876,10 @@ func (service *MessageService) HandleMessageSent(ctx context.Context, params Han
 		ctxLogger.Info(fmt.Sprintf("message [%s] for [%s] has already been processed with status [%s]", message.ID, message.UserID, message.Status))
 		return nil
 	}
+	if message.IsCancelled() {
+		ctxLogger.Info(fmt.Sprintf("message [%s] was cancelled before the phone reported it as sent", message.ID))
+		return nil
+	}
 
 	if !message.IsSending() && !message.IsExpired() && !message.IsScheduled() {
 		msg := fmt.Sprintf("message has wrong status [%s]. expected [%s, %s, %s]", message.Status, entities.MessageStatusSending, entities.MessageStatusExpired, entities.MessageStatusScheduled)
@@ -789,6 +920,10 @@ func (service *MessageService) HandleMessageFailed(ctx context.Context, params H
 		msg := fmt.Sprintf("message has already been delivered with status [%s]", message.Status)
 		return service.tracer.WrapErrorSpan(span, stacktrace.NewError(msg))
 	}
+	if message.IsCancelled() {
+		ctxLogger.Info(fmt.Sprintf("message [%s] was cancelled before the phone reported a failure", message.ID))
+		return nil
+	}
 
 	if err = service.repository.Update(ctx, message.Failed(params.Timestamp, params.ErrorMessage)); err != nil {
 		msg := fmt.Sprintf("cannot update message with id [%s] as sent", message.ID)
@@ -810,6 +945,11 @@ func (service *MessageService) HandleMessageDelivered(ctx context.Context, param
 	if err != nil {
 		msg := fmt.Sprintf("cannot find message with id [%s]", params.ID)
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	if message.IsCancelled() {
+		ctxLogger.Info(fmt.Sprintf("message [%s] was cancelled before the phone reported delivery", message.ID))
+		return nil
 	}
 
 	if !message.IsSent() && !message.IsSending() && !message.IsExpired() && !message.IsScheduled() {
@@ -866,8 +1006,9 @@ func (service *MessageService) HandleMessageNotificationSent(ctx context.Context
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 
+	message.ExpiresAt = params.ExpiresAt
 	if err = service.repository.Update(ctx, message.AddSendAttemptCount()); err != nil {
-		msg := fmt.Sprintf("cannot update message with id [%s] as expired", message.ID)
+		msg := fmt.Sprintf("cannot update message with id [%s] after notification", message.ID)
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 
@@ -893,14 +1034,42 @@ func (service *MessageService) HandleMessageExpired(ctx context.Context, params 
 		return service.tracer.WrapErrorSpan(span, stacktrace.NewError(msg))
 	}
 
-	if err = service.repository.Update(ctx, message.Expired(params.Timestamp)); err != nil {
+	expired, err := service.repository.Expire(ctx, params.UserID, params.ID, params.Timestamp)
+	if err != nil {
 		msg := fmt.Sprintf("cannot update message with id [%s] as expired", message.ID)
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
+	if !expired {
+		ctxLogger.Info(fmt.Sprintf("message with id [%s] was already expired by another worker", message.ID))
+		return nil
+	}
+	message.Expired(params.Timestamp)
 
 	ctxLogger.Info(fmt.Sprintf("message with id [%s] has been updated to status [%s]", message.ID, message.Status))
 
 	if !message.CanBeRescheduled() {
+		return nil
+	}
+
+	if service.notificationService != nil {
+		err = service.notificationService.Schedule(ctx, &PhoneNotificationScheduleParams{
+			UserID:            message.UserID,
+			Owner:             message.Owner,
+			Source:            params.Source,
+			Encrypted:         message.Encrypted,
+			Contact:           message.Contact,
+			Content:           message.Content,
+			SIM:               message.SIM,
+			MessageID:         message.ID,
+			ExactSendTime:     false,
+			ScheduledSendTime: nil,
+		})
+		if err != nil {
+			msg := fmt.Sprintf("cannot schedule retry notification for message with ID [%s]", message.ID)
+			return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		}
+
+		ctxLogger.Info(fmt.Sprintf("retried sending message with ID [%s]", message.ID))
 		return nil
 	}
 
@@ -919,53 +1088,12 @@ func (service *MessageService) HandleMessageExpired(ctx context.Context, params 
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 
-	if err = service.eventDispatcher.Dispatch(ctx, event); err != nil {
+	if err = service.eventDispatcher.DispatchSync(ctx, event); err != nil {
 		msg := fmt.Sprintf("cannot dispatch [%s] event for message with ID [%s]", event.Type(), message.ID)
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 
 	ctxLogger.Info(fmt.Sprintf("retried sending message with ID [%s]", message.ID))
-	return nil
-}
-
-// MessageScheduleExpirationParams are parameters for scheduling the expiration of a message event
-type MessageScheduleExpirationParams struct {
-	MessageID                 uuid.UUID
-	UserID                    entities.UserID
-	NotificationSentAt        time.Time
-	PhoneID                   uuid.UUID
-	MessageExpirationDuration time.Duration
-	Source                    string
-}
-
-// ScheduleExpirationCheck schedules an event to check if a message is expired
-func (service *MessageService) ScheduleExpirationCheck(ctx context.Context, params MessageScheduleExpirationParams) error {
-	ctx, span := service.tracer.Start(ctx)
-	defer span.End()
-
-	ctxLogger := service.tracer.CtxLogger(service.logger, span)
-
-	if params.MessageExpirationDuration == 0 {
-		ctxLogger.Info(fmt.Sprintf("message expiration duration not set for message [%s] using phone [%s]", params.MessageID, params.PhoneID))
-		return nil
-	}
-
-	event, err := service.createMessageSendExpiredCheckEvent(params.Source, &events.MessageSendExpiredCheckPayload{
-		MessageID:   params.MessageID,
-		ScheduledAt: params.NotificationSentAt.Add(params.MessageExpirationDuration),
-		UserID:      params.UserID,
-	})
-	if err != nil {
-		msg := fmt.Sprintf("cannot create event [%s] for message with id [%s]", events.EventTypeMessageSendExpiredCheck, params.MessageID)
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
-	}
-
-	if _, err = service.eventDispatcher.DispatchWithTimeout(ctx, event, params.MessageExpirationDuration); err != nil {
-		msg := fmt.Sprintf("cannot dispatch event [%s] for message with ID [%s]", event.Type(), params.MessageID)
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
-	}
-
-	ctxLogger.Info(fmt.Sprintf("scheduled message id [%s] to expire at [%s]", params.MessageID, params.NotificationSentAt.Add(params.MessageExpirationDuration)))
 	return nil
 }
 
@@ -1017,7 +1145,7 @@ func (service *MessageService) CheckExpired(ctx context.Context, params MessageC
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 
-	if err = service.eventDispatcher.Dispatch(ctx, event); err != nil {
+	if err = service.eventDispatcher.DispatchSync(ctx, event); err != nil {
 		msg := fmt.Sprintf("cannot dispatch event [%s] for message with ID [%s]", event.Type(), params.MessageID)
 		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}

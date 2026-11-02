@@ -41,10 +41,22 @@ type BulkCSVRepository interface {
 	UpdateFileMeta(ctx context.Context, userID entities.UserID, fileID uuid.UUID, status string, lastSentAt *time.Time) error
 	DeleteFile(ctx context.Context, userID entities.UserID, fileID uuid.UUID) error
 	StoreSend(ctx context.Context, send *entities.BulkCSVSend) error
+	StoreSendWithRecipients(ctx context.Context, send *entities.BulkCSVSend, recipients []*entities.BulkCSVSendRecipient) error
 	UpdateSend(ctx context.Context, send *entities.BulkCSVSend) error
 	LoadSend(ctx context.Context, userID entities.UserID, sendID uuid.UUID) (*entities.BulkCSVSend, error)
 	LoadSendByIdempotencyKey(ctx context.Context, userID entities.UserID, key string) (*entities.BulkCSVSend, error)
 	IndexSends(ctx context.Context, userID entities.UserID, fileID uuid.UUID) ([]entities.BulkCSVSend, error)
+	ClaimRecipients(ctx context.Context, now time.Time, limit int, workerID string) ([]entities.BulkCSVSendRecipient, error)
+	MarkRecipientScheduled(ctx context.Context, recipientID uuid.UUID, workerID string, messageID uuid.UUID, timestamp time.Time) (bool, error)
+	MarkRecipientRetry(ctx context.Context, recipientID uuid.UUID, workerID string, scheduledAt time.Time, lastError string, timestamp time.Time) (bool, error)
+	MarkRecipientFailed(ctx context.Context, recipientID uuid.UUID, workerID string, lastError string, timestamp time.Time) (bool, error)
+	RecoverStaleRecipients(ctx context.Context, staleBefore time.Time, maxAttempts uint, timestamp time.Time) ([]uuid.UUID, error)
+	RefreshSendCounts(ctx context.Context, sendID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSend, error)
+	IndexRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID, status string, limit int, offset int) ([]entities.BulkCSVSendRecipient, int64, error)
+	LoadRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID) (*entities.BulkCSVSendRecipient, error)
+	RetryRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSendRecipient, error)
+	CancelRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSendRecipient, error)
+	UpdateRecipientByMessageID(ctx context.Context, userID entities.UserID, messageID uuid.UUID, status string, timestamp time.Time, lastError string) (*entities.BulkCSVSendRecipient, error)
 	UpsertOptOut(ctx context.Context, optOut *entities.BulkOptOut) error
 	DeleteOptOut(ctx context.Context, userID entities.UserID, phoneNumber string) error
 	IndexOptOuts(ctx context.Context, userID entities.UserID) ([]entities.BulkOptOut, error)
@@ -368,6 +380,26 @@ func (r *gormBulkCSVRepository) StoreSend(ctx context.Context, send *entities.Bu
 	return nil
 }
 
+// StoreSendWithRecipients stores a send and its recipients atomically.
+func (r *gormBulkCSVRepository) StoreSendWithRecipients(ctx context.Context, send *entities.BulkCSVSend, recipients []*entities.BulkCSVSendRecipient) error {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(send).Error; err != nil {
+			return err
+		}
+		if len(recipients) == 0 {
+			return nil
+		}
+		return tx.CreateInBatches(recipients, 100).Error
+	})
+	if err != nil {
+		return r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot store bulk CSV send [%s] with recipients", send.ID))
+	}
+	return nil
+}
+
 func (r *gormBulkCSVRepository) UpdateSend(ctx context.Context, send *entities.BulkCSVSend) error {
 	ctx, span := r.tracer.Start(ctx)
 	defer span.End()
@@ -380,6 +412,10 @@ func (r *gormBulkCSVRepository) UpdateSend(ctx context.Context, send *entities.B
 			"failed":       send.Failed,
 			"scheduled":    send.Scheduled,
 			"suppressed":   send.Suppressed,
+			"sent":         send.Sent,
+			"delivered":    send.Delivered,
+			"expired":      send.Expired,
+			"cancelled":    send.Cancelled,
 			"completed_at": send.CompletedAt,
 		}).Error
 	if err != nil {
@@ -432,6 +468,361 @@ func (r *gormBulkCSVRepository) IndexSends(ctx context.Context, userID entities.
 		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot index bulk CSV sends for file [%s]", fileID))
 	}
 	return sends, nil
+}
+
+// ClaimRecipients atomically claims due recipients for processing.
+func (r *gormBulkCSVRepository) ClaimRecipients(ctx context.Context, now time.Time, limit int, workerID string) ([]entities.BulkCSVSendRecipient, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	recipients := make([]entities.BulkCSVSendRecipient, 0)
+	err := r.db.WithContext(ctx).Raw(`
+		UPDATE bulk_csv_send_recipients
+		SET status = ?, attempts = attempts + 1, locked_at = ?, locked_by = ?, updated_at = ?
+		WHERE id IN (
+			SELECT id FROM bulk_csv_send_recipients
+			WHERE status = ? AND (scheduled_at IS NULL OR scheduled_at <= ?)
+			ORDER BY scheduled_at ASC NULLS FIRST, created_at ASC
+			LIMIT ?
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING *`,
+		entities.BulkCSVRecipientStatusSubmitting,
+		now,
+		workerID,
+		now,
+		entities.BulkCSVRecipientStatusQueued,
+		now,
+		limit,
+	).Scan(&recipients).Error
+	if err != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot claim bulk CSV recipients"))
+	}
+	return recipients, nil
+}
+
+// MarkRecipientScheduled records that a recipient was accepted by the message pipeline.
+func (r *gormBulkCSVRepository) MarkRecipientScheduled(ctx context.Context, recipientID uuid.UUID, workerID string, messageID uuid.UUID, timestamp time.Time) (bool, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	result := r.db.WithContext(ctx).Model(&entities.BulkCSVSendRecipient{}).
+		Where("id = ? AND status = ? AND locked_by = ?", recipientID, entities.BulkCSVRecipientStatusSubmitting, workerID).
+		Updates(map[string]any{
+			"status":       entities.BulkCSVRecipientStatusScheduled,
+			"message_id":   messageID,
+			"scheduled_at": nil,
+			"last_error":   "",
+			"locked_at":    nil,
+			"locked_by":    "",
+			"updated_at":   timestamp,
+		})
+	if result.Error != nil {
+		return false, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, "cannot mark bulk CSV recipient [%s] as scheduled", recipientID))
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// MarkRecipientRetry releases a recipient and schedules another submission attempt.
+func (r *gormBulkCSVRepository) MarkRecipientRetry(ctx context.Context, recipientID uuid.UUID, workerID string, scheduledAt time.Time, lastError string, timestamp time.Time) (bool, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	result := r.db.WithContext(ctx).Model(&entities.BulkCSVSendRecipient{}).
+		Where("id = ? AND status = ? AND locked_by = ?", recipientID, entities.BulkCSVRecipientStatusSubmitting, workerID).
+		Updates(map[string]any{
+			"status":       entities.BulkCSVRecipientStatusQueued,
+			"scheduled_at": scheduledAt,
+			"last_error":   lastError,
+			"locked_at":    nil,
+			"locked_by":    "",
+			"updated_at":   timestamp,
+		})
+	if result.Error != nil {
+		return false, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, "cannot schedule retry for bulk CSV recipient [%s]", recipientID))
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// MarkRecipientFailed marks a recipient as permanently failed.
+func (r *gormBulkCSVRepository) MarkRecipientFailed(ctx context.Context, recipientID uuid.UUID, workerID string, lastError string, timestamp time.Time) (bool, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	result := r.db.WithContext(ctx).Model(&entities.BulkCSVSendRecipient{}).
+		Where("id = ? AND status = ? AND locked_by = ?", recipientID, entities.BulkCSVRecipientStatusSubmitting, workerID).
+		Updates(map[string]any{
+			"status":       entities.BulkCSVRecipientStatusFailed,
+			"scheduled_at": nil,
+			"last_error":   lastError,
+			"locked_at":    nil,
+			"locked_by":    "",
+			"updated_at":   timestamp,
+		})
+	if result.Error != nil {
+		return false, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, "cannot mark bulk CSV recipient [%s] as failed", recipientID))
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// RecoverStaleRecipients releases recipients whose worker lease expired.
+func (r *gormBulkCSVRepository) RecoverStaleRecipients(ctx context.Context, staleBefore time.Time, maxAttempts uint, timestamp time.Time) ([]uuid.UUID, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	sendIDs := make([]uuid.UUID, 0)
+	err := r.db.WithContext(ctx).Raw(`
+		UPDATE bulk_csv_send_recipients
+		SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
+			last_error = CASE WHEN attempts >= ? THEN ? ELSE last_error END,
+			locked_at = NULL,
+			locked_by = '',
+			updated_at = ?
+		WHERE status = ? AND locked_at < ?
+		RETURNING send_id`,
+		maxAttempts,
+		entities.BulkCSVRecipientStatusFailed,
+		entities.BulkCSVRecipientStatusQueued,
+		maxAttempts,
+		"maximum submission attempts exceeded",
+		timestamp,
+		entities.BulkCSVRecipientStatusSubmitting,
+		staleBefore,
+	).Scan(&sendIDs).Error
+	if err != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot recover stale bulk CSV recipients"))
+	}
+	return sendIDs, nil
+}
+
+// RefreshSendCounts recomputes a send's progress counters from its recipients.
+func (r *gormBulkCSVRepository) RefreshSendCounts(ctx context.Context, sendID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSend, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	var counts struct {
+		Queued    int
+		Scheduled int
+		Failed    int
+		Sent      int
+		Delivered int
+		Expired   int
+		Cancelled int
+	}
+	err := r.db.WithContext(ctx).Model(&entities.BulkCSVSendRecipient{}).
+		Select(`
+			COUNT(*) FILTER (WHERE status IN ('queued', 'submitting')) AS queued,
+			COUNT(*) FILTER (WHERE status IN ('scheduled', 'sending', 'sent', 'delivered')) AS scheduled,
+			COUNT(*) FILTER (WHERE status IN ('failed', 'expired')) AS failed,
+			COUNT(*) FILTER (WHERE status IN ('sent', 'delivered')) AS sent,
+			COUNT(*) FILTER (WHERE status = 'delivered') AS delivered,
+			COUNT(*) FILTER (WHERE status = 'expired') AS expired,
+			COUNT(*) FILTER (WHERE status = 'cancelled') AS cancelled`).
+		Where("send_id = ?", sendID).
+		Scan(&counts).Error
+	if err != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot count recipients for bulk CSV send [%s]", sendID))
+	}
+
+	send := new(entities.BulkCSVSend)
+	if err = r.db.WithContext(ctx).Where("id = ?", sendID).First(send).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, r.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(ErrCodeNotFound, "bulk CSV send [%s] not found", sendID))
+		}
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load bulk CSV send [%s]", sendID))
+	}
+
+	send.Queued = counts.Queued
+	send.Scheduled = counts.Scheduled
+	send.Failed = counts.Failed
+	send.Sent = counts.Sent
+	send.Delivered = counts.Delivered
+	send.Expired = counts.Expired
+	send.Cancelled = counts.Cancelled
+
+	if counts.Queued > 0 {
+		send.Status = entities.BulkCSVSendStatusSending
+		send.CompletedAt = nil
+	} else if send.CompletedAt == nil {
+		completedAt := timestamp
+		send.CompletedAt = &completedAt
+		switch {
+		case counts.Scheduled > 0 && counts.Failed == 0:
+			send.Status = entities.BulkCSVSendStatusCompleted
+		case counts.Scheduled > 0:
+			send.Status = entities.BulkCSVSendStatusPartial
+		default:
+			send.Status = entities.BulkCSVSendStatusFailed
+		}
+	}
+
+	if err = r.UpdateSend(ctx, send); err != nil {
+		return nil, err
+	}
+	return send, nil
+}
+
+// IndexRecipients lists recipients for one send.
+func (r *gormBulkCSVRepository) IndexRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID, status string, limit int, offset int) ([]entities.BulkCSVSendRecipient, int64, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	base := r.db.WithContext(ctx).Model(&entities.BulkCSVSendRecipient{}).
+		Where("user_id = ? AND send_id = ?", userID, sendID)
+	if status != "" {
+		base = base.Where("status = ?", status)
+	}
+
+	var total int64
+	if err := base.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+		return nil, 0, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot count bulk CSV recipients for send [%s]", sendID))
+	}
+
+	recipients := make([]entities.BulkCSVSendRecipient, 0)
+	if err := base.Order("position ASC").Limit(limit).Offset(offset).Find(&recipients).Error; err != nil {
+		return nil, 0, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot list bulk CSV recipients for send [%s]", sendID))
+	}
+	return recipients, total, nil
+}
+
+// LoadRecipient loads one recipient.
+func (r *gormBulkCSVRepository) LoadRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID) (*entities.BulkCSVSendRecipient, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	recipient := new(entities.BulkCSVSendRecipient)
+	err := r.db.WithContext(ctx).Where("user_id = ? AND id = ?", userID, recipientID).First(recipient).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(ErrCodeNotFound, "bulk CSV recipient [%s] not found", recipientID))
+	}
+	if err != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load bulk CSV recipient [%s]", recipientID))
+	}
+	return recipient, nil
+}
+
+// RetryRecipient requeues a terminal recipient with a new message generation.
+func (r *gormBulkCSVRepository) RetryRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSendRecipient, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	result := r.db.WithContext(ctx).Model(&entities.BulkCSVSendRecipient{}).
+		Where("user_id = ? AND id = ?", userID, recipientID).
+		Where("status IN ?", []string{
+			entities.BulkCSVRecipientStatusFailed,
+			entities.BulkCSVRecipientStatusExpired,
+			entities.BulkCSVRecipientStatusCancelled,
+		}).
+		Updates(map[string]any{
+			"status":       entities.BulkCSVRecipientStatusQueued,
+			"generation":   gorm.Expr("generation + 1"),
+			"attempts":     0,
+			"message_id":   nil,
+			"last_error":   "",
+			"scheduled_at": timestamp,
+			"locked_at":    nil,
+			"locked_by":    "",
+			"updated_at":   timestamp,
+		})
+	if result.Error != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, "cannot retry bulk CSV recipient [%s]", recipientID))
+	}
+	if result.RowsAffected == 0 {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(ErrCodeConflict, "bulk CSV recipient [%s] cannot be retried", recipientID))
+	}
+	return r.LoadRecipient(ctx, userID, recipientID)
+}
+
+// CancelRecipient marks a recipient as cancelled.
+func (r *gormBulkCSVRepository) CancelRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSendRecipient, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	result := r.db.WithContext(ctx).Model(&entities.BulkCSVSendRecipient{}).
+		Where("user_id = ? AND id = ?", userID, recipientID).
+		Where("status IN ?", []string{
+			entities.BulkCSVRecipientStatusQueued,
+			entities.BulkCSVRecipientStatusSubmitting,
+			entities.BulkCSVRecipientStatusScheduled,
+			entities.BulkCSVRecipientStatusSending,
+			entities.BulkCSVRecipientStatusFailed,
+			entities.BulkCSVRecipientStatusExpired,
+			entities.BulkCSVRecipientStatusCancelled,
+		}).
+		Updates(map[string]any{
+			"status":       entities.BulkCSVRecipientStatusCancelled,
+			"scheduled_at": nil,
+			"locked_at":    nil,
+			"locked_by":    "",
+			"updated_at":   timestamp,
+		})
+	if result.Error != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, "cannot cancel bulk CSV recipient [%s]", recipientID))
+	}
+	if result.RowsAffected == 0 {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(ErrCodeConflict, "bulk CSV recipient [%s] cannot be cancelled", recipientID))
+	}
+	return r.LoadRecipient(ctx, userID, recipientID)
+}
+
+// UpdateRecipientByMessageID updates the recipient associated with a message.
+func (r *gormBulkCSVRepository) UpdateRecipientByMessageID(ctx context.Context, userID entities.UserID, messageID uuid.UUID, status string, timestamp time.Time, lastError string) (*entities.BulkCSVSendRecipient, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	var allowed []string
+	switch status {
+	case entities.BulkCSVRecipientStatusSending:
+		allowed = []string{entities.BulkCSVRecipientStatusScheduled}
+	case entities.BulkCSVRecipientStatusSent:
+		allowed = []string{entities.BulkCSVRecipientStatusScheduled, entities.BulkCSVRecipientStatusSending}
+	case entities.BulkCSVRecipientStatusDelivered:
+		allowed = []string{entities.BulkCSVRecipientStatusScheduled, entities.BulkCSVRecipientStatusSending, entities.BulkCSVRecipientStatusSent}
+	case entities.BulkCSVRecipientStatusFailed, entities.BulkCSVRecipientStatusExpired:
+		allowed = []string{entities.BulkCSVRecipientStatusScheduled, entities.BulkCSVRecipientStatusSending}
+	case entities.BulkCSVRecipientStatusCancelled:
+		allowed = []string{
+			entities.BulkCSVRecipientStatusQueued,
+			entities.BulkCSVRecipientStatusSubmitting,
+			entities.BulkCSVRecipientStatusScheduled,
+			entities.BulkCSVRecipientStatusSending,
+		}
+	default:
+		return nil, nil
+	}
+
+	updates := map[string]any{
+		"status":     status,
+		"updated_at": timestamp,
+	}
+	if status == entities.BulkCSVRecipientStatusSent || status == entities.BulkCSVRecipientStatusDelivered {
+		updates["sent_at"] = timestamp
+	}
+	if lastError != "" {
+		updates["last_error"] = lastError
+	}
+	if status == entities.BulkCSVRecipientStatusCancelled {
+		updates["scheduled_at"] = nil
+		updates["locked_at"] = nil
+		updates["locked_by"] = ""
+	}
+
+	result := r.db.WithContext(ctx).Model(&entities.BulkCSVSendRecipient{}).
+		Where("user_id = ? AND message_id = ?", userID, messageID).
+		Where("status IN ?", allowed).
+		Updates(updates)
+	if result.Error != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, "cannot update bulk CSV recipient for message [%s]", messageID))
+	}
+	if result.RowsAffected == 0 {
+		return nil, nil
+	}
+
+	recipient := new(entities.BulkCSVSendRecipient)
+	if err := r.db.WithContext(ctx).Where("user_id = ? AND message_id = ?", userID, messageID).First(recipient).Error; err != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load bulk CSV recipient for message [%s]", messageID))
+	}
+	return recipient, nil
 }
 
 func (r *gormBulkCSVRepository) UpsertOptOut(ctx context.Context, optOut *entities.BulkOptOut) error {

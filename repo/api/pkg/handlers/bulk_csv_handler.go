@@ -60,6 +60,9 @@ func (h *BulkCSVHandler) RegisterRoutes(router fiber.Router, middlewares ...fibe
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-files/:fileID/send", middlewares, h.Send)
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-files/:fileID/sends", middlewares, h.IndexSends)
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-sends/:sendID", middlewares, h.GetSend)
+	h.register(router, fiber.MethodGet, "/v1/bulk-csv-sends/:sendID/recipients", middlewares, h.IndexRecipients)
+	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/recipients/:recipientID/retry", middlewares, h.RetryRecipient)
+	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/recipients/:recipientID/cancel", middlewares, h.CancelRecipient)
 	h.register(router, fiber.MethodGet, "/v1/bulk-opt-outs", middlewares, h.IndexOptOuts)
 	h.register(router, fiber.MethodPost, "/v1/bulk-opt-outs", middlewares, h.StoreOptOut)
 	h.register(router, fiber.MethodDelete, "/v1/bulk-opt-outs/:phoneNumber", middlewares, h.DeleteOptOut)
@@ -451,6 +454,80 @@ func (h *BulkCSVHandler) GetSend(c fiber.Ctx) error {
 		return h.handleServiceError(c, ctxLogger, err, "cannot load send")
 	}
 	return h.responseOK(c, "send fetched successfully", send)
+}
+
+// IndexRecipients lists per-recipient progress for one send.
+func (h *BulkCSVHandler) IndexRecipients(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	sendID, err := uuid.Parse(c.Params("sendID"))
+	if err != nil {
+		return h.responseBadRequest(c, err)
+	}
+	limit, _ := strconv.Atoi(c.Query("limit", "100"))
+	offset, _ := strconv.Atoi(c.Query("offset", "0"))
+	recipients, total, err := h.service.IndexRecipients(
+		ctx,
+		h.userIDFomContext(c),
+		sendID,
+		strings.TrimSpace(c.Query("status")),
+		limit,
+		offset,
+	)
+	if err != nil {
+		return h.handleServiceError(c, ctxLogger, err, "cannot list send recipients")
+	}
+	return h.responseOK(c, fmt.Sprintf("fetched %d recipients", len(recipients)), fiber.Map{
+		"recipients": recipients,
+		"total":      total,
+	})
+}
+
+// RetryRecipient requeues one failed or expired recipient.
+func (h *BulkCSVHandler) RetryRecipient(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	sendID, err := uuid.Parse(c.Params("sendID"))
+	if err != nil {
+		return h.responseBadRequest(c, err)
+	}
+	recipientID, err := uuid.Parse(c.Params("recipientID"))
+	if err != nil {
+		return h.responseBadRequest(c, err)
+	}
+	recipient, err := h.service.RetryRecipient(ctx, h.userIDFomContext(c), sendID, recipientID)
+	if err != nil {
+		if stacktrace.GetCode(err) == repositories.ErrCodeConflict {
+			return h.responseConflict(c, "This recipient can no longer be retried. Refresh the progress list and try again.")
+		}
+		return h.handleServiceError(c, ctxLogger, err, "cannot retry send recipient")
+	}
+	return h.responseOK(c, "recipient queued for retry", recipient)
+}
+
+// CancelRecipient cancels one queued or scheduled recipient.
+func (h *BulkCSVHandler) CancelRecipient(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	sendID, err := uuid.Parse(c.Params("sendID"))
+	if err != nil {
+		return h.responseBadRequest(c, err)
+	}
+	recipientID, err := uuid.Parse(c.Params("recipientID"))
+	if err != nil {
+		return h.responseBadRequest(c, err)
+	}
+	recipient, err := h.service.CancelRecipient(ctx, h.userIDFomContext(c), sendID, recipientID)
+	if err != nil {
+		if stacktrace.GetCode(err) == repositories.ErrCodeConflict {
+			return h.responseConflict(c, "This recipient can no longer be cancelled. It may already have been sent.")
+		}
+		return h.handleServiceError(c, ctxLogger, err, "cannot cancel send recipient")
+	}
+	return h.responseOK(c, "recipient cancelled", recipient)
 }
 
 // IndexOptOuts lists suppressed recipients.

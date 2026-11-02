@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"gorm.io/gorm/clause"
 
@@ -251,6 +252,113 @@ func (repository *gormMessageRepository) Update(ctx context.Context, message *en
 	}
 
 	return nil
+}
+
+// Expire atomically marks an outstanding message as expired.
+func (repository *gormMessageRepository) Expire(ctx context.Context, userID entities.UserID, messageID uuid.UUID, timestamp time.Time) (bool, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	result := repository.db.WithContext(ctx).
+		Model(&entities.Message{}).
+		Where("id = ? AND user_id = ?", messageID, userID).
+		Where("status IN ?", []entities.MessageStatus{
+			entities.MessageStatusPending,
+			entities.MessageStatusScheduled,
+			entities.MessageStatusSending,
+		}).
+		Updates(map[string]interface{}{
+			"status":          entities.MessageStatusExpired,
+			"expired_at":      timestamp,
+			"can_be_polled":   true,
+			"expires_at":      nil,
+			"order_timestamp": timestamp,
+		})
+	if result.Error != nil {
+		msg := fmt.Sprintf("cannot expire message with ID [%s]", messageID)
+		return false, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, msg))
+	}
+
+	return result.RowsAffected > 0, nil
+}
+
+// Cancel atomically marks an unsent message as cancelled.
+func (repository *gormMessageRepository) Cancel(ctx context.Context, userID entities.UserID, messageID uuid.UUID, timestamp time.Time) (bool, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	result := repository.db.WithContext(ctx).
+		Model(&entities.Message{}).
+		Where("id = ? AND user_id = ?", messageID, userID).
+		Where("status IN ?", []entities.MessageStatus{
+			entities.MessageStatusPending,
+			entities.MessageStatusScheduled,
+		}).
+		Updates(map[string]interface{}{
+			"status":          entities.MessageStatusCancelled,
+			"can_be_polled":   false,
+			"expires_at":      nil,
+			"order_timestamp": timestamp,
+			"updated_at":      timestamp,
+		})
+	if result.Error != nil {
+		msg := fmt.Sprintf("cannot cancel message with ID [%s]", messageID)
+		return false, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, msg))
+	}
+
+	return result.RowsAffected > 0, nil
+}
+
+// IndexExpirationCandidates returns outstanding messages whose expiration time has passed.
+func (repository *gormMessageRepository) IndexExpirationCandidates(ctx context.Context, now time.Time, limit int) ([]*entities.Message, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	messages := make([]*entities.Message, 0)
+	err := repository.db.WithContext(ctx).
+		Where("expires_at IS NOT NULL").
+		Where("expires_at <= ?", now).
+		Where("status IN ?", []entities.MessageStatus{
+			entities.MessageStatusPending,
+			entities.MessageStatusScheduled,
+			entities.MessageStatusSending,
+		}).
+		Order("expires_at ASC").
+		Limit(limit).
+		Find(&messages).Error
+	if err != nil {
+		msg := fmt.Sprintf("cannot fetch expiration candidates before [%s]", now)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	return messages, nil
+}
+
+// IndexPendingWithoutNotification returns messages awaiting pickup that have no notification.
+func (repository *gormMessageRepository) IndexPendingWithoutNotification(ctx context.Context, createdBefore time.Time, limit int) ([]*entities.Message, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	messages := make([]*entities.Message, 0)
+	err := repository.db.WithContext(ctx).
+		Table("messages AS m").
+		Select("m.*").
+		Joins("LEFT JOIN phone_notifications AS n ON n.message_id = m.id::text").
+		Where("m.status IN ?", []entities.MessageStatus{
+			entities.MessageStatusPending,
+			entities.MessageStatusScheduled,
+		}).
+		Where("m.created_at < ?", createdBefore).
+		Where("n.id IS NULL").
+		Order("m.created_at ASC").
+		Limit(limit).
+		Scan(&messages).Error
+	if err != nil {
+		msg := fmt.Sprintf("cannot fetch messages without notifications before [%s]", createdBefore)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	return messages, nil
 }
 
 // GetOutstanding fetches messages that still to be sent to the phone

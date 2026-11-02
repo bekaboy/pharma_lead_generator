@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -42,5 +43,11 @@ func main() {
 	}
 
 	container := di.NewContainer(os.Getenv("GCP_PROJECT_ID"), Version)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go container.NotificationWorker().Run(ctx)
+	go container.BulkCSVWorker().Run(ctx)
+
 	container.Logger().Info(container.App().Listen(fmt.Sprintf("%s:%s", os.Getenv("APP_HOST"), os.Getenv("APP_PORT"))).Error())
 }

@@ -9,8 +9,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -54,6 +52,7 @@ type BulkCSVService struct {
 	phoneService   *PhoneService
 	userService    *UserService
 	messageService *MessageService
+	metrics        *BulkCSVMetrics
 }
 
 // NewBulkCSVService creates a new BulkCSVService.
@@ -64,6 +63,7 @@ func NewBulkCSVService(
 	phoneService *PhoneService,
 	userService *UserService,
 	messageService *MessageService,
+	metrics *BulkCSVMetrics,
 ) *BulkCSVService {
 	return &BulkCSVService{
 		logger:         logger.WithService(fmt.Sprintf("%T", &BulkCSVService{})),
@@ -72,6 +72,7 @@ func NewBulkCSVService(
 		phoneService:   phoneService,
 		userService:    userService,
 		messageService: messageService,
+		metrics:        metrics,
 	}
 }
 
@@ -849,6 +850,60 @@ type BulkCSVPreflight struct {
 	SuppressedPhoneNumbers []string `json:"suppressed_phone_numbers"`
 }
 
+// BulkRecipientGuard reports which recipients the legacy bulk upload path must
+// not send to.
+type BulkRecipientGuard struct {
+	// Suppressed lists opted-out recipients, which are skipped silently.
+	Suppressed []string `json:"suppressed"`
+	// Claimed maps a phone number to the saved file that owns it. A claimed
+	// number cannot be sent from the legacy path because it belongs to a
+	// saved batch.
+	Claimed map[string]string `json:"claimed"`
+}
+
+// GuardLegacyRecipients checks opt-outs and saved-file ownership for the
+// legacy bulk upload path.
+func (s *BulkCSVService) GuardLegacyRecipients(ctx context.Context, userID entities.UserID, phoneNumbers []string) (*BulkRecipientGuard, error) {
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+
+	guard := &BulkRecipientGuard{
+		Suppressed: make([]string, 0),
+		Claimed:    make(map[string]string),
+	}
+
+	unique := make([]string, 0, len(phoneNumbers))
+	seen := make(map[string]bool, len(phoneNumbers))
+	for _, number := range phoneNumbers {
+		number = strings.TrimSpace(number)
+		if number == "" || seen[number] {
+			continue
+		}
+		seen[number] = true
+		unique = append(unique, number)
+	}
+	if len(unique) == 0 {
+		return guard, nil
+	}
+
+	optOuts, err := s.repository.OptOutSet(ctx, userID, unique)
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load opt-outs"))
+	}
+	for _, number := range unique {
+		if optOuts[number] {
+			guard.Suppressed = append(guard.Suppressed, number)
+		}
+	}
+
+	owners, err := s.repository.RecipientOwners(ctx, userID, unique, uuid.Nil)
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load recipient owners"))
+	}
+	guard.Claimed = owners
+	return guard, nil
+}
+
 // Preflight validates a saved file without sending it.
 func (s *BulkCSVService) Preflight(ctx context.Context, userID entities.UserID, fileID uuid.UUID) (*BulkCSVPreflight, error) {
 	ctx, span := s.tracer.Start(ctx)
@@ -1001,11 +1056,33 @@ func (s *BulkCSVService) Send(ctx context.Context, userID entities.UserID, fileI
 		IdempotencyKey: params.IdempotencyKey,
 		Status:         entities.BulkCSVSendStatusQueued,
 		Total:          len(snapshot),
+		Queued:         len(snapshot),
 		Suppressed:     suppressed,
 		Snapshot:       snapshot,
 		CreatedAt:      now,
 	}
-	if err := s.repository.StoreSend(ctx, send); err != nil {
+
+	recipients := make([]*entities.BulkCSVSendRecipient, 0, len(snapshot))
+	for _, row := range snapshot {
+		recipients = append(recipients, &entities.BulkCSVSendRecipient{
+			ID:             uuid.New(),
+			SendID:         send.ID,
+			UserID:         userID,
+			FileID:         file.ID,
+			Position:       row.Position,
+			PhoneNumber:    row.PhoneNumber,
+			Sender:         row.Sender,
+			Content:        row.Content,
+			SendAt:         row.SendAt,
+			AttachmentURLs: pq.StringArray(row.AttachmentURLs),
+			Status:         entities.BulkCSVRecipientStatusQueued,
+			ScheduledAt:    &now,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+	}
+
+	if err := s.repository.StoreSendWithRecipients(ctx, send, recipients); err != nil {
 		// A concurrent request may have inserted the same idempotency key.
 		existing, loadErr := s.repository.LoadSendByIdempotencyKey(ctx, userID, params.IdempotencyKey)
 		if loadErr == nil {
@@ -1013,80 +1090,9 @@ func (s *BulkCSVService) Send(ctx context.Context, userID entities.UserID, fileI
 		}
 		return nil, nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot store send"))
 	}
+	s.metrics.RecordSendCreated(ctx, len(snapshot), suppressed)
 
-	_ = s.repository.UpdateFileMeta(ctx, userID, file.ID, entities.BulkCSVStatusSending, &now)
-	send.Status = entities.BulkCSVSendStatusSending
-
-	perPhoneIndex := make(map[string]int)
-	indexes := make([]int, len(snapshot))
-	for i, row := range snapshot {
-		if row.SendAt == nil {
-			indexes[i] = perPhoneIndex[row.Sender]
-			perPhoneIndex[row.Sender]++
-		}
-	}
-
-	var queued atomic.Int64
-	var failed atomic.Int64
-	var scheduled atomic.Int64
-	wg := sync.WaitGroup{}
-	for i := range snapshot {
-		row := snapshot[i]
-		owner, parseErr := phonenumbers.Parse(row.Sender, phonenumbers.UNKNOWN_REGION)
-		if parseErr != nil {
-			failed.Add(1)
-			continue
-		}
-		wg.Add(1)
-		go func(row entities.BulkCSVSnapshotRow, owner *phonenumbers.PhoneNumber, index int) {
-			defer wg.Done()
-			_, sendErr := s.messageService.SendMessage(ctx, MessageSendParams{
-				Source:            params.Source,
-				Owner:             owner,
-				Contact:           row.PhoneNumber,
-				Content:           row.Content,
-				Attachments:       row.AttachmentURLs,
-				SendAt:            row.SendAt,
-				RequestID:         &send.RequestID,
-				UserID:            userID,
-				RequestReceivedAt: now,
-				Index:             index,
-			})
-			if sendErr != nil {
-				failed.Add(1)
-				ctxLogger.Error(stacktrace.Propagate(sendErr, "cannot send CSV row [%d] to [%s]", row.Position+1, row.PhoneNumber))
-				return
-			}
-			if row.SendAt != nil {
-				scheduled.Add(1)
-			} else {
-				queued.Add(1)
-			}
-		}(row, owner, indexes[i])
-	}
-	wg.Wait()
-
-	send.Queued = int(queued.Load())
-	send.Scheduled = int(scheduled.Load())
-	send.Failed = int(failed.Load())
-	completedAt := time.Now().UTC()
-	send.CompletedAt = &completedAt
-	switch {
-	case send.Queued+send.Scheduled == 0:
-		send.Status = entities.BulkCSVSendStatusFailed
-	case send.Failed > 0:
-		send.Status = entities.BulkCSVSendStatusPartial
-	default:
-		send.Status = entities.BulkCSVSendStatusCompleted
-	}
-	if err := s.repository.UpdateSend(ctx, send); err != nil {
-		ctxLogger.Error(stacktrace.Propagate(err, "cannot update send [%s]", send.ID))
-	}
-	fileStatus := entities.BulkCSVStatusReady
-	if send.Queued+send.Scheduled > 0 {
-		fileStatus = entities.BulkCSVStatusSent
-	}
-	if err := s.repository.UpdateFileMeta(ctx, userID, file.ID, fileStatus, &completedAt); err != nil {
+	if err := s.repository.UpdateFileMeta(ctx, userID, file.ID, entities.BulkCSVStatusSending, &now); err != nil {
 		ctxLogger.Error(stacktrace.Propagate(err, "cannot update CSV file status [%s]", file.ID))
 	}
 
@@ -1115,6 +1121,146 @@ func (s *BulkCSVService) LoadSend(ctx context.Context, userID entities.UserID, s
 		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load send [%s]", sendID))
 	}
 	return send, nil
+}
+
+// IndexRecipients lists the per-recipient state of one send.
+func (s *BulkCSVService) IndexRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID, status string, limit int, offset int) ([]entities.BulkCSVSendRecipient, int64, error) {
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+
+	if _, err := s.repository.LoadSend(ctx, userID, sendID); err != nil {
+		return nil, 0, err
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	recipients, total, err := s.repository.IndexRecipients(ctx, userID, sendID, status, limit, offset)
+	if err != nil {
+		return nil, 0, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot list recipients for send [%s]", sendID))
+	}
+	return recipients, total, nil
+}
+
+// RetryRecipient requeues one terminal recipient for a fresh send attempt.
+func (s *BulkCSVService) RetryRecipient(ctx context.Context, userID entities.UserID, sendID uuid.UUID, recipientID uuid.UUID) (*entities.BulkCSVSendRecipient, error) {
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+
+	send, err := s.repository.LoadSend(ctx, userID, sendID)
+	if err != nil {
+		return nil, err
+	}
+	recipient, err := s.repository.LoadRecipient(ctx, userID, recipientID)
+	if err != nil {
+		return nil, err
+	}
+	if recipient.SendID != send.ID {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(repositories.ErrCodeNotFound, "recipient [%s] does not belong to send [%s]", recipientID, sendID))
+	}
+
+	recipient, err = s.repository.RetryRecipient(ctx, userID, recipientID, time.Now().UTC())
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot retry recipient [%s]", recipientID))
+	}
+	s.metrics.RecordRecipientStatus(ctx, recipient.Status)
+
+	if _, err = s.repository.RefreshSendCounts(ctx, send.ID, time.Now().UTC()); err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot refresh send [%s] after retry", send.ID))
+	}
+	return recipient, nil
+}
+
+// CancelRecipient cancels one recipient, including its unsent message when possible.
+func (s *BulkCSVService) CancelRecipient(ctx context.Context, userID entities.UserID, sendID uuid.UUID, recipientID uuid.UUID) (*entities.BulkCSVSendRecipient, error) {
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+
+	send, err := s.repository.LoadSend(ctx, userID, sendID)
+	if err != nil {
+		return nil, err
+	}
+	recipient, err := s.repository.LoadRecipient(ctx, userID, recipientID)
+	if err != nil {
+		return nil, err
+	}
+	if recipient.SendID != send.ID {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(repositories.ErrCodeNotFound, "recipient [%s] does not belong to send [%s]", recipientID, sendID))
+	}
+
+	switch recipient.Status {
+	case entities.BulkCSVRecipientStatusQueued,
+		entities.BulkCSVRecipientStatusSubmitting,
+		entities.BulkCSVRecipientStatusFailed,
+		entities.BulkCSVRecipientStatusExpired,
+		entities.BulkCSVRecipientStatusCancelled:
+		// No message is active, or it already reached a terminal state.
+	case entities.BulkCSVRecipientStatusScheduled, entities.BulkCSVRecipientStatusSending:
+		if recipient.MessageID == nil {
+			return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(repositories.ErrCodeConflict, "recipient [%s] has no cancellable message", recipientID))
+		}
+		if s.messageService == nil {
+			return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(repositories.ErrCodeConflict, "recipient [%s] is already scheduled", recipientID))
+		}
+		if err = s.messageService.CancelMessage(ctx, userID, *recipient.MessageID, "bulk-csv"); err != nil {
+			return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot cancel message for recipient [%s]", recipientID))
+		}
+	case entities.BulkCSVRecipientStatusSent, entities.BulkCSVRecipientStatusDelivered:
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(repositories.ErrCodeConflict, "recipient [%s] has already been sent", recipientID))
+	default:
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(repositories.ErrCodeConflict, "recipient [%s] has unknown status [%s]", recipientID, recipient.Status))
+	}
+
+	recipient, err = s.repository.CancelRecipient(ctx, userID, recipientID, time.Now().UTC())
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot cancel recipient [%s]", recipientID))
+	}
+	s.metrics.RecordRecipientStatus(ctx, recipient.Status)
+
+	updatedSend, err := s.repository.RefreshSendCounts(ctx, send.ID, time.Now().UTC())
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot refresh send [%s] after cancel", send.ID))
+	}
+	s.finalizeFile(ctx, updatedSend)
+	return recipient, nil
+}
+
+// UpdateRecipientFromMessage applies a message lifecycle event to its bulk recipient.
+func (s *BulkCSVService) UpdateRecipientFromMessage(ctx context.Context, userID entities.UserID, messageID uuid.UUID, status string, timestamp time.Time, lastError string) error {
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+
+	recipient, err := s.repository.UpdateRecipientByMessageID(ctx, userID, messageID, status, timestamp, lastError)
+	if err != nil {
+		return s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot update bulk recipient for message [%s]", messageID))
+	}
+	if recipient == nil {
+		return nil
+	}
+	s.metrics.RecordRecipientStatus(ctx, status)
+
+	send, err := s.repository.RefreshSendCounts(ctx, recipient.SendID, timestamp)
+	if err != nil {
+		return s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot refresh send [%s]", recipient.SendID))
+	}
+	s.finalizeFile(ctx, send)
+	return nil
+}
+
+func (s *BulkCSVService) finalizeFile(ctx context.Context, send *entities.BulkCSVSend) {
+	if send == nil || send.CompletedAt == nil {
+		return
+	}
+	status := entities.BulkCSVStatusReady
+	if send.Scheduled > 0 {
+		status = entities.BulkCSVStatusSent
+	}
+	if err := s.repository.UpdateFileMeta(ctx, send.UserID, send.FileID, status, send.CompletedAt); err != nil {
+		s.logger.Error(stacktrace.Propagate(err, "cannot finalize CSV file [%s]", send.FileID))
+	}
 }
 
 // ListOptOuts lists suppressed recipients.

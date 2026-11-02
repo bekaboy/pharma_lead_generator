@@ -2,6 +2,7 @@ package repositories
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -25,4 +26,28 @@ type PhoneNotificationRepository interface {
 
 	// DeleteByMessageID deletes entities.PhoneNotification for a message and user
 	DeleteByMessageID(ctx context.Context, userID entities.UserID, messageID uuid.UUID) error
+
+	// CancelByMessageID cancels pending notifications for a message.
+	CancelByMessageID(ctx context.Context, userID entities.UserID, messageID uuid.UUID, reason string) error
+
+	// ClaimDue atomically claims due pending notifications for processing.
+	ClaimDue(ctx context.Context, now time.Time, limit int, workerID string) ([]entities.PhoneNotification, error)
+
+	// MarkSent marks a claimed notification as successfully sent.
+	MarkSent(ctx context.Context, notificationID uuid.UUID, sentAt time.Time) error
+
+	// MarkRetry releases a claimed notification and schedules a retry.
+	MarkRetry(ctx context.Context, notificationID uuid.UUID, scheduledAt time.Time, lastError string) error
+
+	// MarkFailed marks a claimed notification as permanently failed.
+	MarkFailed(ctx context.Context, notificationID uuid.UUID, lastError string) error
+
+	// MarkCancelled marks a claimed notification as no longer needed.
+	MarkCancelled(ctx context.Context, notificationID uuid.UUID, reason string) error
+
+	// RecoverStale releases processing notifications whose worker lock is stale.
+	RecoverStale(ctx context.Context, staleBefore time.Time) (int64, error)
+
+	// CountPending returns the number of notifications waiting to be sent.
+	CountPending(ctx context.Context) (int64, error)
 }

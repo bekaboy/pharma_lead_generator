@@ -57,8 +57,7 @@ func (dispatcher *EventDispatcher) DispatchSync(ctx context.Context, event cloud
 		return dispatcher.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
 	}
 
-	dispatcher.Publish(ctx, event)
-	return nil
+	return dispatcher.Publish(ctx, event)
 }
 
 // DispatchWithTimeout dispatches an event with a timeout
@@ -95,7 +94,9 @@ func (dispatcher *EventDispatcher) enqueue(ctx context.Context, event cloudevent
 		ctxLogger.Warn(stacktrace.Propagate(err, msg))
 		queueID, err = fmt.Sprintf("local-%s", event.ID()), nil
 		time.AfterFunc(timeout, func() {
-			dispatcher.Publish(ctx, event)
+			if publishErr := dispatcher.Publish(ctx, event); publishErr != nil {
+				ctxLogger.Error(publishErr)
+			}
 		})
 	}
 	return queueID, err
@@ -118,8 +119,8 @@ func (dispatcher *EventDispatcher) Subscribe(eventType string, listener events.E
 	dispatcher.listeners[eventType] = append(dispatcher.listeners[eventType], listener)
 }
 
-// Publish an event to subscribers
-func (dispatcher *EventDispatcher) Publish(ctx context.Context, event cloudevents.Event) {
+// Publish an event to subscribers and return any listener errors.
+func (dispatcher *EventDispatcher) Publish(ctx context.Context, event cloudevents.Event) error {
 	ctx, span, ctxLogger := dispatcher.tracer.StartWithLogger(ctx, dispatcher.logger)
 	defer span.End()
 
@@ -130,22 +131,31 @@ func (dispatcher *EventDispatcher) Publish(ctx context.Context, event cloudevent
 	subscribers, ok := dispatcher.listeners[event.Type()]
 	if !ok {
 		ctxLogger.Info(fmt.Sprintf("no listener is configured for event type [%s] with id [%s]", event.Type(), event.ID()))
-		return
+		return nil
 	}
 
 	var wg sync.WaitGroup
+	errCh := make(chan error, len(subscribers))
 	for _, sub := range subscribers {
 		wg.Add(1)
 		go func(ctx context.Context, sub events.EventListener) {
+			defer wg.Done()
 			if err := sub(ctx, event); err != nil {
 				msg := fmt.Sprintf("subscriber [%T] cannot handle event [%s]", sub, event.Type())
-				ctxLogger.Error(stacktrace.Propagate(err, msg))
+				wrappedErr := stacktrace.Propagate(err, msg)
+				ctxLogger.Error(wrappedErr)
+				errCh <- wrappedErr
 			}
-			wg.Done()
 		}(ctx, sub)
 	}
 
 	wg.Wait()
+	close(errCh)
+
+	listenerErrors := make([]error, 0)
+	for listenerErr := range errCh {
+		listenerErrors = append(listenerErrors, listenerErr)
+	}
 
 	dispatcher.meter.Record(
 		ctx,
@@ -155,6 +165,8 @@ func (dispatcher *EventDispatcher) Publish(ctx context.Context, event cloudevent
 			semconv.CloudeventsEventSpecVersion(event.SpecVersion()),
 		),
 	)
+
+	return errors.Join(listenerErrors...)
 }
 
 func (dispatcher *EventDispatcher) addCloudEventAttributes(span trace.Span, event cloudevents.Event) {

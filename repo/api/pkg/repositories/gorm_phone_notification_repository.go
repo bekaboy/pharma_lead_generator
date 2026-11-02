@@ -78,6 +78,32 @@ func (repository *gormPhoneNotificationRepository) DeleteByMessageID(ctx context
 	return nil
 }
 
+// CancelByMessageID cancels pending notifications for a message.
+func (repository *gormPhoneNotificationRepository) CancelByMessageID(ctx context.Context, userID entities.UserID, messageID uuid.UUID, reason string) error {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	err := repository.db.WithContext(ctx).
+		Model(&entities.PhoneNotification{}).
+		Where("user_id = ? AND message_id = ?", userID, messageID).
+		Where("status IN ?", []string{
+			entities.PhoneNotificationStatusPending,
+			entities.PhoneNotificationStatusProcessing,
+		}).
+		Updates(map[string]interface{}{
+			"status":     entities.PhoneNotificationStatusCancelled,
+			"last_error": reason,
+			"locked_at":  nil,
+			"locked_by":  "",
+		}).Error
+	if err != nil {
+		msg := fmt.Sprintf("cannot cancel [%T] for user [%s] and message with ID [%s]", &entities.PhoneNotification{}, userID, messageID)
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	return nil
+}
+
 // UpdateStatus updates the status of a phone notification.
 func (repository *gormPhoneNotificationRepository) UpdateStatus(ctx context.Context, notificationID uuid.UUID, status entities.PhoneNotificationStatus) error {
 	ctx, span := repository.tracer.Start(ctx)
@@ -103,6 +129,189 @@ func (repository *gormPhoneNotificationRepository) UpdateStatus(ctx context.Cont
 	return nil
 }
 
+// ClaimDue atomically claims due pending notifications for processing.
+func (repository *gormPhoneNotificationRepository) ClaimDue(
+	ctx context.Context,
+	now time.Time,
+	limit int,
+	workerID string,
+) ([]entities.PhoneNotification, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	notifications := make([]entities.PhoneNotification, 0)
+	query := `
+		WITH due AS (
+			SELECT id
+			FROM phone_notifications
+			WHERE status = ? AND scheduled_at <= ?
+			ORDER BY scheduled_at ASC
+			LIMIT ?
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE phone_notifications AS n
+		SET status = ?,
+			locked_at = ?,
+			locked_by = ?,
+			attempts = n.attempts + 1,
+			updated_at = ?
+		FROM due
+		WHERE n.id = due.id
+		RETURNING n.*
+	`
+	if err := repository.db.WithContext(ctx).Raw(
+		query,
+		entities.PhoneNotificationStatusPending,
+		now,
+		limit,
+		entities.PhoneNotificationStatusProcessing,
+		now,
+		workerID,
+		now,
+	).Scan(&notifications).Error; err != nil {
+		msg := fmt.Sprintf("cannot claim due notifications before [%s]", now)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	return notifications, nil
+}
+
+// MarkSent marks a claimed notification as successfully sent.
+func (repository *gormPhoneNotificationRepository) MarkSent(ctx context.Context, notificationID uuid.UUID, sentAt time.Time) error {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	err := repository.db.WithContext(ctx).
+		Model(&entities.PhoneNotification{}).
+		Where("id = ?", notificationID).
+		Updates(map[string]interface{}{
+			"status":     entities.PhoneNotificationStatusSent,
+			"sent_at":    sentAt,
+			"locked_at":  nil,
+			"locked_by":  "",
+			"updated_at": sentAt,
+		}).Error
+	if err != nil {
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot mark notification [%s] as sent", notificationID))
+	}
+
+	return nil
+}
+
+// MarkRetry releases a claimed notification and schedules a retry.
+func (repository *gormPhoneNotificationRepository) MarkRetry(
+	ctx context.Context,
+	notificationID uuid.UUID,
+	scheduledAt time.Time,
+	lastError string,
+) error {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	now := time.Now().UTC()
+	err := repository.db.WithContext(ctx).
+		Model(&entities.PhoneNotification{}).
+		Where("id = ?", notificationID).
+		Updates(map[string]interface{}{
+			"status":       entities.PhoneNotificationStatusPending,
+			"scheduled_at": scheduledAt,
+			"last_error":   lastError,
+			"locked_at":    nil,
+			"locked_by":    "",
+			"updated_at":   now,
+		}).Error
+	if err != nil {
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot reschedule notification [%s]", notificationID))
+	}
+
+	return nil
+}
+
+// MarkFailed marks a claimed notification as permanently failed.
+func (repository *gormPhoneNotificationRepository) MarkFailed(ctx context.Context, notificationID uuid.UUID, lastError string) error {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	now := time.Now().UTC()
+	err := repository.db.WithContext(ctx).
+		Model(&entities.PhoneNotification{}).
+		Where("id = ?", notificationID).
+		Updates(map[string]interface{}{
+			"status":     entities.PhoneNotificationStatusFailed,
+			"last_error": lastError,
+			"locked_at":  nil,
+			"locked_by":  "",
+			"updated_at": now,
+		}).Error
+	if err != nil {
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot mark notification [%s] as failed", notificationID))
+	}
+
+	return nil
+}
+
+// MarkCancelled marks a claimed notification as no longer needed.
+func (repository *gormPhoneNotificationRepository) MarkCancelled(ctx context.Context, notificationID uuid.UUID, reason string) error {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	now := time.Now().UTC()
+	err := repository.db.WithContext(ctx).
+		Model(&entities.PhoneNotification{}).
+		Where("id = ?", notificationID).
+		Updates(map[string]interface{}{
+			"status":     entities.PhoneNotificationStatusCancelled,
+			"last_error": reason,
+			"locked_at":  nil,
+			"locked_by":  "",
+			"updated_at": now,
+		}).Error
+	if err != nil {
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot cancel notification [%s]", notificationID))
+	}
+
+	return nil
+}
+
+// RecoverStale releases processing notifications whose worker lock is stale.
+func (repository *gormPhoneNotificationRepository) RecoverStale(ctx context.Context, staleBefore time.Time) (int64, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	result := repository.db.WithContext(ctx).
+		Model(&entities.PhoneNotification{}).
+		Where("status = ?", entities.PhoneNotificationStatusProcessing).
+		Where("locked_at < ?", staleBefore).
+		Updates(map[string]interface{}{
+			"status":     entities.PhoneNotificationStatusPending,
+			"locked_at":  nil,
+			"locked_by":  "",
+			"updated_at": time.Now().UTC(),
+		})
+	if result.Error != nil {
+		return 0, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, "cannot recover stale notifications before [%s]", staleBefore))
+	}
+
+	return result.RowsAffected, nil
+}
+
+// CountPending returns the number of notifications waiting to be sent.
+func (repository *gormPhoneNotificationRepository) CountPending(ctx context.Context) (int64, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	var count int64
+	err := repository.db.WithContext(ctx).
+		Model(&entities.PhoneNotification{}).
+		Where("status = ?", entities.PhoneNotificationStatusPending).
+		Count(&count).Error
+	if err != nil {
+		return 0, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot count pending notifications"))
+	}
+
+	return count, nil
+}
+
 // Schedule stores a phone notification and calculates its final scheduled time.
 // The final time is determined by combining:
 // 1. the next allowed time from the message send schedule
@@ -124,10 +333,20 @@ func (repository *gormPhoneNotificationRepository) Schedule(
 	}
 
 	err := crdbgorm.ExecuteTx(ctx, repository.db, nil, func(tx *gorm.DB) error {
+		var lockedPhoneID string
+		if err := tx.WithContext(ctx).
+			Raw("SELECT id FROM phones WHERE id = ? FOR UPDATE", notification.PhoneID).
+			Scan(&lockedPhoneID).Error; err != nil {
+			return stacktrace.Propagate(err, "cannot lock phone [%s] for notification scheduling", notification.PhoneID)
+		}
+		if lockedPhoneID == "" {
+			return stacktrace.NewError("phone [%s] does not exist while scheduling notification", notification.PhoneID)
+		}
+
 		lastNotification := new(entities.PhoneNotification)
 
 		err := tx.WithContext(ctx).
-			Where("phone_id = ?", notification.PhoneID).
+			Where("phone_id = ? AND status <> ?", notification.PhoneID, entities.PhoneNotificationStatusCancelled).
 			Order("scheduled_at desc").
 			First(lastNotification).
 			Error
@@ -231,7 +450,7 @@ func (repository *gormPhoneNotificationRepository) ScheduleExact(
 	var count int64
 	if err := repository.db.WithContext(ctx).
 		Model(&entities.PhoneNotification{}).
-		Where("message_id = ? AND status = ?", notification.MessageID, entities.PhoneNotificationStatusPending).
+		Where("message_id = ? AND status IN ?", notification.MessageID, []string{entities.PhoneNotificationStatusPending, entities.PhoneNotificationStatusProcessing}).
 		Count(&count).Error; err != nil {
 		return repository.tracer.WrapErrorSpan(
 			span,

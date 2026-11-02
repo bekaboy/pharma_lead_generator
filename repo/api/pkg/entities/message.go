@@ -49,6 +49,9 @@ const (
 	// MessageStatusExpired means the message could not be sent by the mobile phone after 5 minutes
 	MessageStatusExpired = "expired"
 
+	// MessageStatusCancelled means the message was cancelled before the phone sent it.
+	MessageStatusCancelled = "cancelled"
+
 	// MessageStatusDeleted is for deleted messages and threads
 	MessageStatusDeleted = "deleted"
 )
@@ -85,15 +88,15 @@ func (s SIM) String() string {
 // Message represents a message sent between 2 phone numbers
 type Message struct {
 	ID          uuid.UUID      `json:"id" gorm:"primaryKey;type:uuid;" example:"32343a19-da5e-4b1b-a767-3298a73703cb"`
-	RequestID   *string        `json:"request_id" example:"153554b5-ae44-44a0-8f4f-7bbac5657ad4" validate:"optional"`
+	RequestID   *string        `json:"request_id" example:"153554b5-ae44-44a0-8f4f-7bbac5657ad4" validate:"optional" gorm:"index:idx_messages_user_request,priority:2"`
 	Owner       string         `json:"owner" example:"+18005550199"`
-	UserID      UserID         `json:"user_id" gorm:"index:idx_messages__user_id" example:"WB7DRDWrJZRGbYrv2CKGkqbzvqdC"`
+	UserID      UserID         `json:"user_id" gorm:"index:idx_messages__user_id;index:idx_messages_user_request,priority:1" example:"WB7DRDWrJZRGbYrv2CKGkqbzvqdC"`
 	Contact     string         `json:"contact" example:"+18005550100"`
 	Content     string         `json:"content" example:"This is a sample text message"`
 	Attachments pq.StringArray `json:"attachments" gorm:"type:text[]" swaggertype:"array,string" example:"https://example.com/image.jpg,https://example.com/video.mp4"`
 	Encrypted   bool           `json:"encrypted" example:"false" gorm:"default:false"`
 	Type        MessageType    `json:"type" example:"mobile-terminated"`
-	Status      MessageStatus  `json:"status" example:"pending"`
+	Status      MessageStatus  `json:"status" example:"pending" gorm:"index:idx_messages_status_expires,priority:1"`
 	// SIM is the SIM card to use to send the message
 	// * SMS1: use the SIM card in slot 1
 	// * SMS2: use the SIM card in slot 2
@@ -113,6 +116,7 @@ type Message struct {
 	ScheduledSendTime       *time.Time `json:"scheduled_send_time" example:"2022-06-05T14:26:09.527976+03:00" validate:"optional"`
 	DeliveredAt             *time.Time `json:"delivered_at" example:"2022-06-05T14:26:09.527976+03:00" validate:"optional"`
 	ExpiredAt               *time.Time `json:"expired_at" example:"2022-06-05T14:26:09.527976+03:00" validate:"optional"`
+	ExpiresAt               *time.Time `json:"expires_at" example:"2022-06-05T14:26:09.527976+03:00" validate:"optional" gorm:"index:idx_messages_status_expires,priority:2"`
 	FailedAt                *time.Time `json:"failed_at" example:"2022-06-05T14:26:09.527976+03:00" validate:"optional"`
 	CanBePolled             bool       `json:"-" example:"false" swaggerignore:"true"`
 	SendAttemptCount        uint       `json:"send_attempt_count" example:"0"`
@@ -144,6 +148,11 @@ func (message *Message) IsScheduled() bool {
 // IsExpired checks if a message is expired
 func (message *Message) IsExpired() bool {
 	return message.Status == MessageStatusExpired
+}
+
+// IsCancelled checks if a message was cancelled before it was sent.
+func (message *Message) IsCancelled() bool {
+	return message.Status == MessageStatusCancelled
 }
 
 // CanBeRescheduled checks if a message can be rescheduled
@@ -200,6 +209,7 @@ func (message *Message) Expired(timestamp time.Time) *Message {
 	message.ExpiredAt = &timestamp
 	message.Status = MessageStatusExpired
 	message.CanBePolled = true
+	message.ExpiresAt = nil
 	message.updateOrderTimestamp(timestamp)
 	return message
 }

@@ -79,6 +79,18 @@ func (service *PhoneNotificationService) DeleteByMessageID(ctx context.Context, 
 	return nil
 }
 
+// CancelByMessageID cancels pending notifications for a message.
+func (service *PhoneNotificationService) CancelByMessageID(ctx context.Context, userID entities.UserID, messageID uuid.UUID, reason string) error {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	if err := service.phoneNotificationRepository.CancelByMessageID(ctx, userID, messageID, reason); err != nil {
+		msg := fmt.Sprintf("could not cancel notifications for user [%s] and message with ID [%s]", userID, messageID)
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	return nil
+}
+
 // SendHeartbeatFCM sends a heartbeat message so the phone can request a heartbeat
 func (service *PhoneNotificationService) SendHeartbeatFCM(ctx context.Context, payload *events.PhoneHeartbeatMissedPayload) error {
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
@@ -130,6 +142,74 @@ type PhoneNotificationSendParams struct {
 	MessageID           uuid.UUID
 }
 
+// NotificationSendError describes why a phone notification could not be sent.
+type NotificationSendError struct {
+	Err       error
+	Retryable bool
+}
+
+// Error returns the underlying error message.
+func (e *NotificationSendError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying error.
+func (e *NotificationSendError) Unwrap() error {
+	return e.Err
+}
+
+// SendClaimed sends a notification that has already been claimed by a worker.
+func (service *PhoneNotificationService) SendClaimed(ctx context.Context, params *PhoneNotificationSendParams) error {
+	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
+	defer span.End()
+
+	phone, err := service.phoneRepository.LoadByID(ctx, params.UserID, params.PhoneID)
+	if err != nil {
+		msg := fmt.Sprintf("cannot load phone with userID [%s] and phoneID [%s]", params.UserID, params.PhoneID)
+		return &NotificationSendError{Err: errors.New(msg), Retryable: false}
+	}
+
+	if phone.FcmToken == nil {
+		msg := fmt.Sprintf("phone with id [%s] has no FCM token", phone.ID)
+		return &NotificationSendError{Err: errors.New(msg), Retryable: false}
+	}
+
+	ttl := phone.MessageExpirationDuration()
+	result, err := service.messagingClient.Send(ctx, &messaging.Message{
+		Data: map[string]string{
+			"KEY_MESSAGE_ID": params.MessageID.String(),
+		},
+		Android: &messaging.AndroidConfig{
+			Priority: "normal",
+			TTL:      &ttl,
+		},
+		Token: *phone.FcmToken,
+	})
+	if err != nil {
+		ctxLogger.Warn(stacktrace.Propagate(
+			err,
+			"cannot send FCM to phone with ID [%s] for user with ID [%s] and message [%s]",
+			phone.ID,
+			phone.UserID,
+			params.MessageID,
+		))
+		return &NotificationSendError{Err: err, Retryable: isRetryableFCMError(err)}
+	}
+
+	return service.handleNotificationSent(ctx, phone, result, params)
+}
+
+func isRetryableFCMError(err error) bool {
+	if messaging.IsRegistrationTokenNotRegistered(err) ||
+		messaging.IsInvalidArgument(err) ||
+		messaging.IsMismatchedCredential(err) ||
+		messaging.IsInvalidAPNSCredentials(err) {
+		return false
+	}
+
+	return true
+}
+
 // Send sends a message when a message is sent
 func (service *PhoneNotificationService) Send(ctx context.Context, params *PhoneNotificationSendParams) error {
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
@@ -160,12 +240,10 @@ func (service *PhoneNotificationService) Send(ctx context.Context, params *Phone
 	if err != nil {
 		ctxLogger.Warn(stacktrace.Propagate(
 			err,
-			fmt.Sprintf(
-				"cannot send FCM to phone with ID [%s] for user with ID [%s] and message [%s]",
-				phone.ID,
-				phone.UserID,
-				params.MessageID,
-			),
+			"cannot send FCM to phone with ID [%s] for user with ID [%s] and message [%s]",
+			phone.ID,
+			phone.UserID,
+			params.MessageID,
 		))
 		msg := fmt.Sprintf("cannot send notification to your phone [%s]. Reinstall the httpSMS app on your Android phone.", phone.PhoneNumber)
 		return service.handleNotificationFailed(ctx, errors.New(msg), params)
@@ -238,10 +316,6 @@ func (service *PhoneNotificationService) Schedule(ctx context.Context, params *P
 		ctxLogger.Error(err)
 	}
 
-	if err = service.dispatchMessageNotificationSend(ctx, params.Source, notification); err != nil {
-		return service.tracer.WrapErrorSpan(span, err)
-	}
-
 	ctxLogger.Info(fmt.Sprintf(
 		"message with id [%s] notification scheduled for [%s] with id [%s] with phone schedule ID [%s]",
 		params.MessageID,
@@ -275,38 +349,12 @@ func (service *PhoneNotificationService) scheduleExact(
 		ctxLogger.Error(err)
 	}
 
-	if err := service.dispatchMessageNotificationSend(ctx, params.Source, notification); err != nil {
-		return service.tracer.WrapErrorSpan(span, err)
-	}
-
 	ctxLogger.Info(fmt.Sprintf(
 		"message with id [%s] exact notification scheduled for [%s] with id [%s]",
 		params.MessageID,
 		notification.ScheduledAt,
 		notification.ID,
 	))
-	return nil
-}
-
-func (service *PhoneNotificationService) dispatchMessageNotificationSend(
-	ctx context.Context,
-	source string,
-	notification *entities.PhoneNotification,
-) error {
-	event, err := service.createMessageNotificationSendEvent(source, &events.MessageNotificationSendPayload{
-		MessageID:      notification.MessageID,
-		UserID:         notification.UserID,
-		PhoneID:        notification.PhoneID,
-		ScheduledAt:    notification.ScheduledAt,
-		NotificationID: notification.ID,
-	})
-	if err != nil {
-		return stacktrace.Propagate(err, fmt.Sprintf("cannot create [%s] event for notification [%s]", events.EventTypeMessageNotificationSend, notification.ID))
-	}
-
-	if _, err = service.eventDispatcher.DispatchWithTimeout(ctx, event, notification.ScheduledAt.Sub(time.Now())); err != nil {
-		return stacktrace.Propagate(err, fmt.Sprintf("cannot dispatch event [%s] for notification [%s]", event.Type(), notification.ID))
-	}
 	return nil
 }
 
@@ -331,7 +379,7 @@ func (service *PhoneNotificationService) dispatchMessageNotificationScheduled(
 		return stacktrace.Propagate(err, fmt.Sprintf("cannot create [%s] event for notification [%s]", events.EventTypeMessageNotificationScheduled, notification.ID))
 	}
 
-	if err = service.eventDispatcher.Dispatch(ctx, event); err != nil {
+	if err = service.eventDispatcher.DispatchSync(ctx, event); err != nil {
 		return stacktrace.Propagate(err, fmt.Sprintf("cannot dispatch event [%s] for notification [%s]", event.Type(), notification.ID))
 	}
 	return nil
@@ -345,17 +393,20 @@ func (service *PhoneNotificationService) handleNotificationFailed(ctx context.Co
 
 	msg := fmt.Sprintf("cannot send notification for message [%s] to phone [%s]", params.MessageID, params.PhoneNotificationID)
 	ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	errorMessage := err.Error()
 
-	event, err := service.createMessageNotificationFailedEvent(params.Source, err.Error(), params)
+	event, err := service.createMessageNotificationFailedEvent(params.Source, errorMessage, params)
 	if err != nil {
 		return stacktrace.Propagate(err, fmt.Sprintf("cannot create [%s] event for notification [%s]", events.EventTypeMessageNotificationFailed, params.PhoneNotificationID))
 	}
 
-	if err = service.eventDispatcher.Dispatch(ctx, event); err != nil {
+	if err = service.eventDispatcher.DispatchSync(ctx, event); err != nil {
 		return stacktrace.Propagate(err, fmt.Sprintf("cannot dispatch event [%s] for notification [%s]", event.Type(), params.PhoneNotificationID))
 	}
 
-	service.updateStatus(ctx, params.PhoneNotificationID, entities.PhoneNotificationStatusFailed)
+	if err = service.phoneNotificationRepository.MarkFailed(ctx, params.PhoneNotificationID, errorMessage); err != nil {
+		return stacktrace.Propagate(err, "cannot mark notification [%s] as failed", params.PhoneNotificationID)
+	}
 	return nil
 }
 
@@ -372,16 +423,20 @@ func (service *PhoneNotificationService) handleNotificationSent(
 
 	ctxLogger.Info(fmt.Sprintf("sent notification [%s] for message [%s] to phone [%s]", result, params.MessageID, params.PhoneID))
 
+	if err := service.phoneNotificationRepository.MarkSent(ctx, params.PhoneNotificationID, time.Now().UTC()); err != nil {
+		return stacktrace.Propagate(err, "cannot mark notification [%s] as sent", params.PhoneNotificationID)
+	}
+
 	event, err := service.createMessageNotificationSentEvent(params.Source, phone, result, params)
 	if err != nil {
-		return stacktrace.Propagate(err, fmt.Sprintf("cannot create [%s] event for notification [%s]", events.EventTypeMessageNotificationSent, params.PhoneNotificationID))
+		ctxLogger.Error(stacktrace.Propagate(err, fmt.Sprintf("cannot create [%s] event for notification [%s]", events.EventTypeMessageNotificationSent, params.PhoneNotificationID)))
+		return nil
 	}
 
-	if err = service.eventDispatcher.Dispatch(ctx, event); err != nil {
-		return stacktrace.Propagate(err, fmt.Sprintf("cannot dispatch event [%s] for notification [%s]", event.Type(), params.PhoneNotificationID))
+	if err = service.eventDispatcher.DispatchSync(ctx, event); err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, fmt.Sprintf("cannot dispatch event [%s] for notification [%s]", event.Type(), params.PhoneNotificationID)))
 	}
 
-	service.updateStatus(ctx, params.PhoneNotificationID, entities.PhoneNotificationStatusSent)
 	return nil
 }
 

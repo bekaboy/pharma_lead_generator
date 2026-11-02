@@ -103,9 +103,38 @@ type BulkCSVSend struct {
 	Failed         int                  `json:"failed"`
 	Scheduled      int                  `json:"scheduled"`
 	Suppressed     int                  `json:"suppressed"`
+	Sent           int                  `json:"sent"`
+	Delivered      int                  `json:"delivered"`
+	Expired        int                  `json:"expired"`
+	Cancelled      int                  `json:"cancelled"`
 	Snapshot       []BulkCSVSnapshotRow `json:"snapshot" gorm:"type:jsonb;serializer:json"`
 	CreatedAt      time.Time            `json:"created_at"`
 	CompletedAt    *time.Time           `json:"completed_at,omitempty"`
+}
+
+// BulkCSVSendRecipient is one recipient in an asynchronous bulk CSV send.
+type BulkCSVSendRecipient struct {
+	ID             uuid.UUID      `json:"id" gorm:"type:uuid;primaryKey"`
+	SendID         uuid.UUID      `json:"send_id" gorm:"type:uuid;uniqueIndex:idx_bulk_csv_send_recipients_send_position,priority:1;index:idx_bulk_csv_send_recipients_send_status,priority:1"`
+	UserID         UserID         `json:"user_id" gorm:"type:string;index:idx_bulk_csv_send_recipients_user_status,priority:1"`
+	FileID         uuid.UUID      `json:"file_id" gorm:"type:uuid;index:idx_bulk_csv_send_recipients_file"`
+	Position       int            `json:"position" gorm:"uniqueIndex:idx_bulk_csv_send_recipients_send_position,priority:2"`
+	PhoneNumber    string         `json:"phone_number" gorm:"index:idx_bulk_csv_send_recipients_phone"`
+	Sender         string         `json:"sender"`
+	Content        string         `json:"content"`
+	SendAt         *time.Time     `json:"send_at,omitempty"`
+	AttachmentURLs pq.StringArray `json:"attachment_urls" gorm:"type:text[]" swaggertype:"array,string"`
+	Status         string         `json:"status" gorm:"default:queued;index:idx_bulk_csv_send_recipients_user_status,priority:2;index:idx_bulk_csv_send_recipients_send_status,priority:2;index:idx_bulk_csv_send_recipients_status_scheduled,priority:1"`
+	ScheduledAt    *time.Time     `json:"scheduled_at,omitempty" gorm:"index:idx_bulk_csv_send_recipients_status_scheduled,priority:2"`
+	MessageID      *uuid.UUID     `json:"message_id,omitempty" gorm:"type:uuid;index:idx_bulk_csv_send_recipients_message"`
+	Generation     uint           `json:"generation" gorm:"default:0"`
+	Attempts       uint           `json:"attempts" gorm:"default:0"`
+	LastError      string         `json:"last_error,omitempty"`
+	LockedAt       *time.Time     `json:"locked_at,omitempty"`
+	LockedBy       string         `json:"locked_by,omitempty"`
+	SentAt         *time.Time     `json:"sent_at,omitempty"`
+	CreatedAt      time.Time      `json:"created_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
 }
 
 // BulkCSVRecipientClaim reserves a recipient phone number for one saved CSV file.
@@ -140,4 +169,14 @@ const (
 	BulkCSVSendStatusCompleted = "completed"
 	BulkCSVSendStatusPartial   = "partial"
 	BulkCSVSendStatusFailed    = "failed"
+
+	BulkCSVRecipientStatusQueued     = "queued"
+	BulkCSVRecipientStatusSubmitting = "submitting"
+	BulkCSVRecipientStatusScheduled  = "scheduled"
+	BulkCSVRecipientStatusSending    = "sending"
+	BulkCSVRecipientStatusSent       = "sent"
+	BulkCSVRecipientStatusDelivered  = "delivered"
+	BulkCSVRecipientStatusFailed     = "failed"
+	BulkCSVRecipientStatusExpired    = "expired"
+	BulkCSVRecipientStatusCancelled  = "cancelled"
 )
