@@ -1254,6 +1254,7 @@ func (container *Container) TelegramAuthService() (service *services.TelegramAut
 		container.Logger(),
 		container.Tracer(),
 		container.FirebaseAuthClient(),
+		container.DB(),
 	)
 }
 

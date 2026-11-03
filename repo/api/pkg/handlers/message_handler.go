@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -106,6 +107,10 @@ func (h *MessageHandler) PostSend(c fiber.Ctx) error {
 
 	message, err := h.service.SendMessage(ctx, request.ToMessageSendParams(h.userIDFomContext(c), c.OriginalURL()))
 	if err != nil {
+		if errors.Is(err, services.ErrSenderNotRegistered) {
+			ctxLogger.Warn(stacktrace.Propagate(err, "sender is not registered for user [%s]", h.userIDFomContext(c)))
+			return h.responseUnprocessable(c, err)
+		}
 		msg := fmt.Sprintf("cannot send message with paylod [%s]", c.Body())
 		ctxLogger.Error(stacktrace.Propagate(err, msg))
 		return h.responseInternalServerError(c)

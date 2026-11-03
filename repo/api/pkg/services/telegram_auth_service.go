@@ -19,6 +19,7 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/palantir/stacktrace"
+	"gorm.io/gorm"
 )
 
 var (
@@ -61,18 +62,24 @@ type TelegramAuthService struct {
 	logger     telemetry.Logger
 	tracer     telemetry.Tracer
 	authClient *auth.Client
-	botToken   string
-	adminIDs   map[int64]struct{}
-	userID     entities.UserID
-	now        func() time.Time
+	// db resolves a Telegram id to the httpSMS user that owns that workspace.
+	// It may be nil in tests, in which case only the env fallback applies.
+	db       *gorm.DB
+	botToken string
+	adminIDs map[int64]struct{}
+	// userID is the fallback account for ids listed in ADMIN_TELEGRAM_IDS. It
+	// keeps the very first boot working before the staff table has a row.
+	userID entities.UserID
+	now    func() time.Time
 }
 
 // NewTelegramAuthService creates a new TelegramAuthService.
-func NewTelegramAuthService(logger telemetry.Logger, tracer telemetry.Tracer, authClient *auth.Client) *TelegramAuthService {
+func NewTelegramAuthService(logger telemetry.Logger, tracer telemetry.Tracer, authClient *auth.Client, db *gorm.DB) *TelegramAuthService {
 	return &TelegramAuthService{
 		logger:     logger.WithService(fmt.Sprintf("%T", &TelegramAuthService{})),
 		tracer:     tracer,
 		authClient: authClient,
+		db:         db,
 		botToken:   strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
 		adminIDs:   parseTelegramAdminIDs(os.Getenv("ADMIN_TELEGRAM_IDS")),
 		userID:     entities.UserID(telegramEnvWithDefault("TELEGRAM_MINIAPP_USER_ID", defaultTelegramMiniAppUser)),
@@ -103,12 +110,12 @@ func parseTelegramAdminIDs(value string) map[int64]struct{} {
 	return ids
 }
 
-// Authenticate verifies Telegram init data and returns a Firebase custom token for the configured user.
+// Authenticate verifies Telegram init data and returns a Firebase custom token for the caller's own workspace account.
 func (service *TelegramAuthService) Authenticate(ctx context.Context, initData string) (*TelegramAuthResult, error) {
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
 	defer span.End()
 
-	telegramUser, err := service.VerifyInitData(initData)
+	telegramUser, userID, err := service.verify(ctx, initData)
 	if err != nil {
 		return nil, service.tracer.WrapErrorSpan(span, err)
 	}
@@ -117,24 +124,87 @@ func (service *TelegramAuthService) Authenticate(ctx context.Context, initData s
 		return nil, service.tracer.WrapErrorSpan(span, ErrTelegramAuthNotConfigured)
 	}
 
-	token, err := service.authClient.CustomToken(ctx, string(service.userID))
+	token, err := service.authClient.CustomToken(ctx, string(userID))
 	if err != nil {
 		msg := fmt.Sprintf("cannot create firebase custom token for Telegram user [%d]", telegramUser.ID)
 		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "%s", msg))
 	}
 
-	ctxLogger.Info(fmt.Sprintf("authenticated Telegram mini app user [%d] as [%s]", telegramUser.ID, service.userID))
+	ctxLogger.Info(fmt.Sprintf("authenticated Telegram mini app user [%d] as [%s]", telegramUser.ID, userID))
 
 	return &TelegramAuthResult{
 		Token:          token,
-		UserID:         service.userID,
+		UserID:         userID,
 		TelegramUserID: telegramUser.ID,
 	}, nil
 }
 
 // VerifyInitData validates Telegram WebApp init data and returns the Telegram user.
 func (service *TelegramAuthService) VerifyInitData(initData string) (*TelegramUser, error) {
-	if service.botToken == "" || len(service.adminIDs) == 0 || service.userID == "" {
+	user, _, err := service.verify(context.Background(), initData)
+	return user, err
+}
+
+// verify validates the init data and resolves the httpSMS account it may act as.
+func (service *TelegramAuthService) verify(ctx context.Context, initData string) (*TelegramUser, entities.UserID, error) {
+	telegramUser, err := service.verifySignature(initData)
+	if err != nil {
+		return nil, "", err
+	}
+
+	userID, ok := service.accountFor(ctx, telegramUser.ID)
+	if !ok {
+		return nil, "", ErrTelegramUserNotAuthorized
+	}
+	return telegramUser, userID, nil
+}
+
+// accountFor maps a Telegram id to the httpSMS user of the workspace it belongs
+// to. Each admin therefore signs in as their own account and the dashboard
+// shows only their data.
+//
+// The staff row is authoritative. An id in ADMIN_TELEGRAM_IDS falls back to
+// TELEGRAM_MINIAPP_USER_ID so the first boot, before the staff table exists,
+// still works.
+func (service *TelegramAuthService) accountFor(ctx context.Context, telegramID int64) (entities.UserID, bool) {
+	if service.db != nil {
+		var userID string
+		err := service.db.WithContext(ctx).Raw(`
+			SELECT w.httpsms_user_id
+			  FROM staff s
+			  JOIN workspaces w ON w.id = s.workspace_id
+			 WHERE s.telegram_id = ? AND s.active = true AND s.role = 'admin'
+			 LIMIT 1
+		`, telegramID).Scan(&userID).Error
+		if err != nil {
+			// A lookup failure must not fall through to the shared fallback
+			// account: that would hand one admin another admin's data.
+			service.logger.Error(err)
+			return "", false
+		}
+		if userID != "" {
+			var count int64
+			if err := service.db.WithContext(ctx).Table("users").Where("id = ?", userID).Count(&count).Error; err != nil {
+				service.logger.Error(err)
+				return "", false
+			}
+			if count == 0 {
+				service.logger.Error(fmt.Errorf("workspace account [%s] for Telegram user [%d] has no httpSMS user row", userID, telegramID))
+				return "", false
+			}
+			return entities.UserID(userID), true
+		}
+	}
+
+	if _, ok := service.adminIDs[telegramID]; ok && service.userID != "" {
+		return service.userID, true
+	}
+	return "", false
+}
+
+// verifySignature validates Telegram WebApp init data and returns the Telegram user.
+func (service *TelegramAuthService) verifySignature(initData string) (*TelegramUser, error) {
+	if service.botToken == "" || service.userID == "" {
 		return nil, ErrTelegramAuthNotConfigured
 	}
 
@@ -194,10 +264,6 @@ func (service *TelegramAuthService) VerifyInitData(initData string) (*TelegramUs
 	var telegramUser TelegramUser
 	if err := json.Unmarshal([]byte(values.Get("user")), &telegramUser); err != nil || telegramUser.ID == 0 {
 		return nil, ErrTelegramInitDataMalformed
-	}
-
-	if _, ok := service.adminIDs[telegramUser.ID]; !ok {
-		return nil, ErrTelegramUserNotAuthorized
 	}
 
 	return &telegramUser, nil

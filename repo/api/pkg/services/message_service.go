@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -20,6 +21,12 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 )
+
+// ErrSenderNotRegistered means the "from" number has no phone row under this
+// account, so no handset would ever collect the message. Sending would report
+// success while nothing left the device, which is the failure this guard
+// exists to prevent.
+var ErrSenderNotRegistered = errors.New("sender number is not registered on this account")
 
 // ServiceAttachment represents attachment data passed to the service layer
 type ServiceAttachment struct {
@@ -495,7 +502,23 @@ func (service *MessageService) SendMessage(ctx context.Context, params MessageSe
 
 	ctxLogger := service.tracer.CtxLogger(service.logger, span)
 
-	sendAttempts, sim, _ := service.phoneSettings(ctx, params.UserID, phonenumbers.Format(params.Owner, phonenumbers.E164))
+	// A message whose "from" number is not registered to this account is never
+	// picked up by a handset: the API would store it and report success while
+	// nothing is sent. Refusing here turns that silent loss into a visible
+	// error, which is the only safe behaviour for a sending platform.
+	owner := phonenumbers.Format(params.Owner, phonenumbers.E164)
+	if _, err := service.phoneService.Load(ctx, params.UserID, owner); err != nil {
+		if stacktrace.GetCode(err) == repositories.ErrCodeNotFound {
+			ctxLogger.Error(stacktrace.Propagate(err, "sender [%s] is not registered for user [%s]", owner, params.UserID))
+			return nil, service.tracer.WrapErrorSpan(span, fmt.Errorf(
+				"%w: sender [%s] is not registered on this account; pair the phone in the Android app first",
+				ErrSenderNotRegistered, owner))
+		}
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot check sender [%s] for user [%s]", owner, params.UserID))
+		return nil, service.tracer.WrapErrorSpan(span, err)
+	}
+
+	sendAttempts, sim, _ := service.phoneSettings(ctx, params.UserID, owner)
 
 	messageID := params.MessageID
 	if messageID == uuid.Nil {

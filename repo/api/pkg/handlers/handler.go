@@ -23,6 +23,16 @@ func (h *handler) responseBadRequest(c fiber.Ctx, err error) error {
 	})
 }
 
+// responseUnprocessable reports a request that is well formed but cannot be
+// accepted, such as sending from a number this account does not own.
+func (h *handler) responseUnprocessable(c fiber.Ctx, err error) error {
+	return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{
+		"status":  "error",
+		"message": err.Error(),
+		"data":    fiber.Map{},
+	})
+}
+
 func (h *handler) responseInternalServerError(c fiber.Ctx) error {
 	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 		"status":  "error",
