@@ -518,7 +518,7 @@ func (repository *gormMessageRepository) GetWebhookTest(ctx context.Context, use
 	var events []InboundEvent
 	err := repository.db.WithContext(ctx).
 		Table("messages AS e").
-		Select("e.id as message_id, e.owner as `from`, e.contact as `to`, e.content, e.user_id as workspace_id, e.created_at as received_at").
+		Select("e.id as message_id, e.owner as \"from\", e.contact as \"to\", e.content, e.user_id as workspace_id, e.created_at as received_at").
 		Where("e.user_id = ? AND e.type = ?", userID, "mobile-originated").
 		Order("e.created_at DESC").
 		Limit(limit).
