@@ -43,15 +43,14 @@ func getAPIKeyFromRequest(c fiber.Ctx) string {
 		return apiKey
 	}
 
+	// Do NOT parse the body here — c.Bind().Body() consumes the stream and
+	// breaks downstream handlers that also need to read the body (e.g.,
+	// /v1/auth/telegram). The API key is expected in the x-api-key header
+	// or query string; body parsing is intentionally omitted.
+
 	payload := struct {
 		APIKey string `json:"x-api-key" form:"x-api-key" query:"x-api-key"`
 	}{}
-
-	if c.HasBody() {
-		if err := c.Bind().Body(&payload); err == nil && payload.APIKey != "" {
-			return payload.APIKey
-		}
-	}
 
 	if err := c.Bind().Query(&payload); err != nil {
 		return ""
