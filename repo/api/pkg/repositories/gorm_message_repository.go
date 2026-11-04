@@ -467,11 +467,10 @@ func (repository *gormMessageRepository) GetWorkspaceStats(ctx context.Context, 
 	}
 	stats.MessagesPending = int(pending7d)
 
-	// Get opt-outs (7 days) - buyers with opt_in = false updated recently
+	// Get opt-outs (7 days) - from bulk_opt_outs table
 	var optOuts7d int64
-	if err := repository.db.WithContext(ctx).Model(&entities.BulkCSVRow{}).
-		Joins("JOIN bulk_csv_files ON bulk_csv_files.id = bulk_csv_rows.file_id").
-		Where("bulk_csv_files.user_id = ? AND bulk_csv_rows.valid = ? AND bulk_csv_rows.updated_at >= ?", userID, false, sevenDaysAgo).
+	if err := repository.db.WithContext(ctx).Model(&entities.BulkOptOut{}).
+		Where("user_id = ? AND created_at >= ?", userID, sevenDaysAgo).
 		Count(&optOuts7d).Error; err != nil {
 		msg := fmt.Sprintf("cannot count opt-outs for user [%s]", userID)
 		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
@@ -518,9 +517,9 @@ func (repository *gormMessageRepository) GetWebhookTest(ctx context.Context, use
 
 	var events []InboundEvent
 	err := repository.db.WithContext(ctx).
-		Table("phone_received_events AS e").
+		Table("messages AS e").
 		Select("e.id as message_id, e.owner as `from`, e.contact as `to`, e.content, e.user_id as workspace_id, e.created_at as received_at").
-		Where("e.user_id = ?", userID).
+		Where("e.user_id = ? AND e.type = ?", userID, "mobile-originated").
 		Order("e.created_at DESC").
 		Limit(limit).
 		Scan(&events).Error
