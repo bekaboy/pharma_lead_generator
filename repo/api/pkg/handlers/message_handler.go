@@ -3,6 +3,7 @@ package handlers
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,6 +67,8 @@ func (h *MessageHandler) RegisterPhoneAPIKeyRoutes(router fiber.Router, middlewa
 	h.register(router, fiber.MethodPost, "/v1/messages/receive", middlewares, h.PostReceive)
 	h.register(router, fiber.MethodPost, "/v1/messages/calls/missed", middlewares, h.PostCallMissed)
 	h.register(router, fiber.MethodGet, "/v1/messages/outstanding", middlewares, h.GetOutstanding)
+	h.register(router, fiber.MethodGet, "/v1/stats", middlewares, h.GetStats)
+	h.register(router, fiber.MethodGet, "/v1/webhook/test", middlewares, h.GetWebhookTest)
 }
 
 // PostSend a new entities.Message
@@ -230,6 +233,71 @@ func (h *MessageHandler) GetOutstanding(c fiber.Ctx) error {
 	}
 
 	return h.responseOK(c, "outstanding message fetched successfully", message)
+}
+
+// GetStats returns workspace statistics
+// @Summary      Get workspace statistics
+// @Description  Get aggregated statistics for the current workspace
+// @Security	 ApiKeyAuth
+// @Tags         Messages
+// @Accept       json
+// @Produce      json
+// @Success      200  {object}  responses.MessageStatsResponse
+// @Failure      401  {object}  responses.Unauthorized
+// @Failure      500  {object}  responses.InternalServerError
+// @Router       /stats [get]
+func (h *MessageHandler) GetStats(c fiber.Ctx) error {
+	ctx, span := h.tracer.StartFromFiberCtx(c)
+	defer span.End()
+
+	ctxLogger := h.tracer.CtxLogger(h.logger, span)
+
+	userID := h.userIDFomContext(c)
+	stats, err := h.service.GetWorkspaceStats(ctx, userID)
+	if err != nil {
+		msg := fmt.Sprintf("cannot get workspace stats for user [%s]", userID)
+		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		return h.responseInternalServerError(c)
+	}
+
+	return h.responseOK(c, "workspace statistics fetched successfully", stats)
+}
+
+// GetWebhookTest returns recent inbound webhook payloads for testing
+// @Summary      Get recent inbound webhook payloads
+// @Description  Get recent inbound webhook payloads for debugging
+// @Security	 ApiKeyAuth
+// @Tags         Messages
+// @Accept       json
+// @Produce      json
+// @Param        limit   query  int  false  "number of payloads to return (default 10, max 50)"  minimum(1)  maximum(50)
+// @Success      200  {object}  responses.WebhookTestResponse
+// @Failure      401  {object}  responses.Unauthorized
+// @Failure      500  {object}  responses.InternalServerError
+// @Router       /webhook/test [get]
+func (h *MessageHandler) GetWebhookTest(c fiber.Ctx) error {
+	ctx, span := h.tracer.StartFromFiberCtx(c)
+	defer span.End()
+
+	ctxLogger := h.tracer.CtxLogger(h.logger, span)
+
+	userID := h.userIDFomContext(c)
+	
+	limit := 10
+	if l := c.Query("limit"); l != "" {
+		if n, err := strconv.Atoi(l); err == nil && n > 0 && n <= 50 {
+			limit = n
+		}
+	}
+
+	payloads, err := h.service.GetWebhookTest(ctx, userID, limit)
+	if err != nil {
+		msg := fmt.Sprintf("cannot get webhook test data for user [%s]", userID)
+		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		return h.responseInternalServerError(c)
+	}
+
+	return h.responseOK(c, "webhook test data fetched successfully", payloads)
 }
 
 // Index returns messages sent between 2 phone numbers

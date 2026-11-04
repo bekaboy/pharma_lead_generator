@@ -413,3 +413,135 @@ func (repository *gormMessageRepository) order(params IndexParams, defaultSortBy
 
 	return fmt.Sprintf("%s %s", sortBy, direction)
 }
+
+
+// GetWorkspaceStats returns aggregated statistics for a workspace (API user).
+func (repository *gormMessageRepository) GetWorkspaceStats(ctx context.Context, userID entities.UserID) (*WorkspaceStats, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	stats := &WorkspaceStats{}
+
+	// Get phone count
+	var phonesTotal, phonesRegistered int64
+	if err := repository.db.WithContext(ctx).Model(&entities.Phone{}).
+		Where("user_id = ?", userID).
+		Count(&phonesTotal).Error; err != nil {
+		msg := fmt.Sprintf("cannot count phones for user [%s]", userID)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	stats.PhonesTotal = int(phonesTotal)
+
+	if err := repository.db.WithContext(ctx).Model(&entities.Phone{}).
+		Where("user_id = ? AND fcm_token IS NOT NULL AND fcm_token != ''", userID).
+		Count(&phonesRegistered).Error; err != nil {
+		msg := fmt.Sprintf("cannot count registered phones for user [%s]", userID)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	stats.PhonesRegistered = int(phonesRegistered)
+
+	// Get message stats (7 days)
+	sevenDaysAgo := time.Now().Add(-7 * 24 * time.Hour)
+	var sent7d, failed7d, pending7d int64
+	if err := repository.db.WithContext(ctx).Model(&entities.Message{}).
+		Where("user_id = ? AND status = ? AND created_at >= ?", userID, entities.MessageStatusSent, sevenDaysAgo).
+		Count(&sent7d).Error; err != nil {
+		msg := fmt.Sprintf("cannot count sent messages for user [%s]", userID)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	stats.MessagesSent7d = int(sent7d)
+
+	if err := repository.db.WithContext(ctx).Model(&entities.Message{}).
+		Where("user_id = ? AND status = ? AND created_at >= ?", userID, entities.MessageStatusFailed, sevenDaysAgo).
+		Count(&failed7d).Error; err != nil {
+		msg := fmt.Sprintf("cannot count failed messages for user [%s]", userID)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	stats.MessagesFailed7d = int(failed7d)
+
+	if err := repository.db.WithContext(ctx).Model(&entities.Message{}).
+		Where("user_id = ? AND (status = ? OR status = ?) AND created_at >= ?", userID, entities.MessageStatusPending, entities.MessageStatusScheduled, sevenDaysAgo).
+		Count(&pending7d).Error; err != nil {
+		msg := fmt.Sprintf("cannot count pending messages for user [%s]", userID)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	stats.MessagesPending = int(pending7d)
+
+	// Get opt-outs (7 days) - buyers with opt_in = false updated recently
+	var optOuts7d int64
+	if err := repository.db.WithContext(ctx).Model(&entities.BulkCSVRow{}).
+		Joins("JOIN bulk_csv_files ON bulk_csv_files.id = bulk_csv_rows.file_id").
+		Where("bulk_csv_files.user_id = ? AND bulk_csv_rows.valid = ? AND bulk_csv_rows.updated_at >= ?", userID, false, sevenDaysAgo).
+		Count(&optOuts7d).Error; err != nil {
+		msg := fmt.Sprintf("cannot count opt-outs for user [%s]", userID)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	stats.OptOuts7d = int(optOuts7d)
+
+	// Get CSV file stats
+	var csvFiles int64
+	if err := repository.db.WithContext(ctx).Model(&entities.BulkCSVFile{}).
+		Where("user_id = ? AND deleted_at IS NULL", userID).
+		Count(&csvFiles).Error; err != nil {
+		msg := fmt.Sprintf("cannot count CSV files for user [%s]", userID)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	stats.CsvFiles = int(csvFiles)
+
+	var totalContacts int64
+	if err := repository.db.WithContext(ctx).Model(&entities.BulkCSVFile{}).
+		Where("user_id = ? AND deleted_at IS NULL", userID).
+		Select("COALESCE(SUM(row_count), 0)").
+		Scan(&totalContacts).Error; err != nil {
+		msg := fmt.Sprintf("cannot sum contacts for user [%s]", userID)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	stats.CsvContacts = int(totalContacts)
+
+	return stats, nil
+}
+
+// GetWebhookTest returns recent inbound webhook payloads for testing.
+func (repository *gormMessageRepository) GetWebhookTest(ctx context.Context, userID entities.UserID, limit int) ([]WebhookTestPayload, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	// Query the phone_received_events table for recent inbound messages
+	type InboundEvent struct {
+		MessageID   string    `json:"message_id"`
+		From        string    `json:"from"`
+		To          string    `json:"to"`
+		Content     string    `json:"content"`
+		WorkspaceID string    `json:"workspace_id"`
+		ReceivedAt  time.Time `json:"received_at"`
+	}
+
+	var events []InboundEvent
+	err := repository.db.WithContext(ctx).
+		Table("phone_received_events AS e").
+		Select("e.id as message_id, e.owner as `from`, e.contact as `to`, e.content, e.user_id as workspace_id, e.created_at as received_at").
+		Where("e.user_id = ?", userID).
+		Order("e.created_at DESC").
+		Limit(limit).
+		Scan(&events).Error
+
+	if err != nil {
+		msg := fmt.Sprintf("cannot fetch inbound events for user [%s]", userID)
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	payloads := make([]WebhookTestPayload, len(events))
+	for i, e := range events {
+		payloads[i] = WebhookTestPayload{
+			MessageID:   e.MessageID,
+			From:        e.From,
+			To:          e.To,
+			Content:     e.Content,
+			WorkspaceID: e.WorkspaceID,
+			ReceivedAt:  e.ReceivedAt,
+		}
+	}
+
+	return payloads, nil
+}
+

@@ -8,6 +8,28 @@ import (
 	"github.com/google/uuid"
 )
 
+// WorkspaceStats holds aggregated statistics for a workspace (API user).
+type WorkspaceStats struct {
+	PhonesTotal      int `json:"phones_total"`
+	PhonesRegistered int `json:"phones_registered"`
+	MessagesSent7d   int `json:"messages_sent_7d"`
+	MessagesFailed7d int `json:"messages_failed_7d"`
+	MessagesPending  int `json:"messages_pending"`
+	OptOuts7d        int `json:"opt_outs_7d"`
+	CsvFiles         int `json:"csv_files"`
+	CsvContacts      int `json:"csv_contacts"`
+}
+
+// WebhookTestPayload represents one inbound webhook payload for testing.
+type WebhookTestPayload struct {
+	MessageID   string    `json:"message_id"`
+	From        string    `json:"from"`
+	To          string    `json:"to"`
+	Content     string    `json:"content"`
+	WorkspaceID string    `json:"workspace_id"`
+	ReceivedAt  time.Time `json:"received_at"`
+}
+
 // MessageRepository loads and persists an entities.Message
 type MessageRepository interface {
 	// Store a new entities.Message
@@ -54,4 +76,10 @@ type MessageRepository interface {
 
 	// IndexPendingWithoutNotification returns messages awaiting pickup that have no notification.
 	IndexPendingWithoutNotification(ctx context.Context, createdBefore time.Time, limit int) ([]*entities.Message, error)
+
+	// GetWorkspaceStats returns aggregated statistics for a workspace.
+	GetWorkspaceStats(ctx context.Context, userID entities.UserID) (*WorkspaceStats, error)
+
+	// GetWebhookTest returns recent inbound webhook payloads for testing.
+	GetWebhookTest(ctx context.Context, userID entities.UserID, limit int) ([]WebhookTestPayload, error)
 }

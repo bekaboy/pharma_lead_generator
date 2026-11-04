@@ -1332,3 +1332,62 @@ func (service *MessageService) createMessagePhoneDeliveredEvent(source string, p
 func (service *MessageService) createMessageSendRetryEvent(source string, payload *events.MessageSendRetryPayload) (cloudevents.Event, error) {
 	return service.createEvent(events.EventTypeMessageSendRetry, source, payload)
 }
+
+
+// WorkspaceStats holds aggregated statistics for a workspace.
+type WorkspaceStats struct {
+	OrgsActive       int `json:"orgs_active"`
+	OrgsPending      int `json:"orgs_pending"`
+	OrgsSuspended    int `json:"orgs_suspended"`
+	ProductsTotal    int `json:"products_total"`
+	ProductsApproved int `json:"products_approved"`
+	ProductsPending  int `json:"products_pending"`
+	ProductsRejected int `json:"products_rejected"`
+	MessagesSent7d   int `json:"messages_sent_7d"`
+	MessagesFailed7d int `json:"messages_failed_7d"`
+	MessagesPending  int `json:"messages_pending"`
+	OptOuts7d        int `json:"opt_outs_7d"`
+	PendingApprovals int `json:"pending_approvals"`
+	CsvFiles         int `json:"csv_files"`
+	CsvContacts      int `json:"csv_contacts"`
+}
+
+// WebhookTestPayload represents one inbound webhook payload for testing.
+type WebhookTestPayload struct {
+	MessageID   string    `json:"message_id"`
+	From        string    `json:"from"`
+	To          string    `json:"to"`
+	Content     string    `json:"content"`
+	WorkspaceID string    `json:"workspace_id"`
+	ReceivedAt  time.Time `json:"received_at"`
+}
+
+// GetWorkspaceStats returns aggregated statistics for a workspace.
+func (service *MessageService) GetWorkspaceStats(ctx context.Context, userID entities.UserID) (*repositories.WorkspaceStats, error) {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	// Get stats from the repository
+	stats, err := service.repository.GetWorkspaceStats(ctx, userID)
+	if err != nil {
+		msg := fmt.Sprintf("cannot get workspace stats for user [%s]", userID)
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	return stats, nil
+}
+
+// GetWebhookTest returns recent inbound webhook payloads for testing.
+func (service *MessageService) GetWebhookTest(ctx context.Context, userID entities.UserID, limit int) ([]repositories.WebhookTestPayload, error) {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	payloads, err := service.repository.GetWebhookTest(ctx, userID, limit)
+	if err != nil {
+		msg := fmt.Sprintf("cannot get webhook test data for user [%s]", userID)
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+
+	return payloads, nil
+}
+
