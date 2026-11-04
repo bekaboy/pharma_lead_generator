@@ -635,6 +635,69 @@ func (service *MessageService) CancelMessage(ctx context.Context, userID entitie
 	return nil
 }
 
+// RetryMessage resets a failed or expired message and queues it for another
+// send attempt. Unlike RequeueMessage (which only repairs a missing
+// notification), this refreshes the expiry and attempt counter first, so the
+// expiration worker does not immediately cancel the retry.
+func (service *MessageService) RetryMessage(ctx context.Context, userID entities.UserID, messageID uuid.UUID, source string) (*entities.Message, error) {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	ctxLogger := service.tracer.CtxLogger(service.logger, span)
+
+	message, err := service.repository.Load(ctx, userID, messageID)
+	if err != nil {
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load message [%s]", messageID))
+	}
+	if message.Status != entities.MessageStatusFailed && message.Status != entities.MessageStatusExpired {
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(
+			repositories.ErrCodeConflict,
+			"message [%s] has status [%s] and cannot be retried; only failed or expired messages can be retried",
+			messageID, message.Status,
+		))
+	}
+
+	phone, err := service.phoneService.Load(ctx, userID, message.Owner)
+	if err != nil {
+		if stacktrace.GetCode(err) == repositories.ErrCodeNotFound {
+			return nil, service.tracer.WrapErrorSpan(span, fmt.Errorf(
+				"%w: sender [%s] is not registered on this account; pair the phone in the Android app first",
+				ErrSenderNotRegistered, message.Owner))
+		}
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load phone [%s]", message.Owner))
+	}
+
+	now := time.Now().UTC()
+	retried, err := service.repository.Retry(ctx, userID, messageID, now, now.Add(phone.MessageExpirationDuration()))
+	if err != nil {
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot retry message [%s]", messageID))
+	}
+	if !retried {
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(
+			repositories.ErrCodeConflict,
+			"message [%s] can no longer be retried", messageID,
+		))
+	}
+
+	// Any notification left from the failed attempt is stale. Cancel it before
+	// scheduling the new one so the phone never sees two sends for one retry.
+	if service.notificationService != nil {
+		if err := service.notificationService.CancelByMessageID(ctx, userID, messageID, fmt.Sprintf("message retried by [%s]", source)); err != nil {
+			ctxLogger.Error(err)
+		}
+	}
+
+	message, err = service.repository.Load(ctx, userID, messageID)
+	if err != nil {
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot reload retried message [%s]", messageID))
+	}
+	if err := service.RequeueMessage(ctx, message, source); err != nil {
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot requeue retried message [%s]", messageID))
+	}
+
+	return service.repository.Load(ctx, userID, messageID)
+}
+
 // RequeueMessage dispatches the message.api.sent event for an existing message.
 // It is used by the recovery worker when a message has no notification at all.
 func (service *MessageService) RequeueMessage(ctx context.Context, message *entities.Message, source string) error {

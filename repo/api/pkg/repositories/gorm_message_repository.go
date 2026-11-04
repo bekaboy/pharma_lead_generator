@@ -309,6 +309,44 @@ func (repository *gormMessageRepository) Cancel(ctx context.Context, userID enti
 	return result.RowsAffected > 0, nil
 }
 
+// Retry atomically resets a failed or expired message so it can be sent again.
+//
+// The old expiry is the reason a naive requeue never worked: the notification
+// was scheduled, then the expiration worker immediately cancelled it because
+// expires_at was still in the past. A retry therefore gets a fresh expiry and a
+// clean attempt counter, exactly like a newly accepted message.
+func (repository *gormMessageRepository) Retry(ctx context.Context, userID entities.UserID, messageID uuid.UUID, timestamp time.Time, expiresAt time.Time) (bool, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	result := repository.db.WithContext(ctx).
+		Model(&entities.Message{}).
+		Where("id = ? AND user_id = ?", messageID, userID).
+		Where("status IN ?", []entities.MessageStatus{
+			entities.MessageStatusFailed,
+			entities.MessageStatusExpired,
+		}).
+		Updates(map[string]interface{}{
+			"status":                    entities.MessageStatusPending,
+			"send_attempt_count":        0,
+			"last_attempted_at":         nil,
+			"notification_scheduled_at": nil,
+			"expires_at":                expiresAt,
+			"expired_at":                nil,
+			"failed_at":                 nil,
+			"failure_reason":            nil,
+			"can_be_polled":             false,
+			"order_timestamp":           timestamp,
+			"updated_at":                timestamp,
+		})
+	if result.Error != nil {
+		msg := fmt.Sprintf("cannot retry message with ID [%s]", messageID)
+		return false, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, msg))
+	}
+
+	return result.RowsAffected > 0, nil
+}
+
 // IndexExpirationCandidates returns outstanding messages whose expiration time has passed.
 func (repository *gormMessageRepository) IndexExpirationCandidates(ctx context.Context, now time.Time, limit int) ([]*entities.Message, error) {
 	ctx, span := repository.tracer.Start(ctx)
@@ -413,7 +451,6 @@ func (repository *gormMessageRepository) order(params IndexParams, defaultSortBy
 
 	return fmt.Sprintf("%s %s", sortBy, direction)
 }
-
 
 // GetWorkspaceStats returns aggregated statistics for a workspace (API user).
 func (repository *gormMessageRepository) GetWorkspaceStats(ctx context.Context, userID entities.UserID) (*WorkspaceStats, error) {
@@ -543,4 +580,3 @@ func (repository *gormMessageRepository) GetWebhookTest(ctx context.Context, use
 
 	return payloads, nil
 }
-

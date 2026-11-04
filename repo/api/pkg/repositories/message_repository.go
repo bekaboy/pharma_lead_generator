@@ -44,6 +44,9 @@ type MessageRepository interface {
 	// Cancel atomically marks an unsent message as cancelled and returns false when it can no longer be cancelled.
 	Cancel(ctx context.Context, userID entities.UserID, messageID uuid.UUID, timestamp time.Time) (bool, error)
 
+	// Retry atomically resets a failed or expired message for another send attempt.
+	Retry(ctx context.Context, userID entities.UserID, messageID uuid.UUID, timestamp time.Time, expiresAt time.Time) (bool, error)
+
 	// Load an entities.Message by ID
 	Load(ctx context.Context, userID entities.UserID, messageID uuid.UUID) (*entities.Message, error)
 

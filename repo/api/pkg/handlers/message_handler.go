@@ -282,7 +282,7 @@ func (h *MessageHandler) GetWebhookTest(c fiber.Ctx) error {
 	ctxLogger := h.tracer.CtxLogger(h.logger, span)
 
 	userID := h.userIDFomContext(c)
-	
+
 	limit := 10
 	if l := c.Query("limit"); l != "" {
 		if n, err := strconv.Atoi(l); err == nil && n > 0 && n <= 50 {
@@ -528,25 +528,20 @@ func (h *MessageHandler) RetryMessage(c fiber.Ctx) error {
 	}
 
 	userID := h.userIDFomContext(c)
-	message, err := h.service.GetMessage(ctx, userID, uuid.MustParse(messageID))
-	if stacktrace.GetCode(err) == repositories.ErrCodeNotFound {
-		return h.responseNotFound(c, fmt.Sprintf("cannot find message with ID [%s]", messageID))
-	}
+	message, err := h.service.RetryMessage(ctx, userID, uuid.MustParse(messageID), "admin_retry")
 	if err != nil {
-		msg := fmt.Sprintf("cannot find message with id [%s]", messageID)
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
-		return h.responseInternalServerError(c)
-	}
-
-	// Only retry failed or expired messages
-	if message.Status != entities.MessageStatusFailed && message.Status != entities.MessageStatusExpired {
-		return h.responseUnprocessable(c, fmt.Errorf("message with status [%s] cannot be retried; only failed or expired messages can be retried", message.Status))
-	}
-
-	if err = h.service.RequeueMessage(ctx, message, "admin_retry"); err != nil {
-		msg := fmt.Sprintf("cannot retry message with ID [%s] for user with ID [%s]", messageID, userID)
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
-		return h.responseInternalServerError(c)
+		switch {
+		case stacktrace.GetCode(err) == repositories.ErrCodeNotFound:
+			return h.responseNotFound(c, fmt.Sprintf("cannot find message with ID [%s]", messageID))
+		case errors.Is(err, services.ErrSenderNotRegistered):
+			return h.responseUnprocessable(c, err)
+		case stacktrace.GetCode(err) == repositories.ErrCodeConflict:
+			return h.responseUnprocessable(c, err)
+		default:
+			msg := fmt.Sprintf("cannot retry message with ID [%s] for user with ID [%s]", messageID, userID)
+			ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+			return h.responseInternalServerError(c)
+		}
 	}
 
 	return h.responseOK(c, "message queued for retry", message)
