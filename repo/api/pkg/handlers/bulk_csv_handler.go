@@ -62,6 +62,7 @@ func (h *BulkCSVHandler) RegisterRoutes(router fiber.Router, middlewares ...fibe
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-sends/:sendID", middlewares, h.GetSend)
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-sends/:sendID/recipients", middlewares, h.IndexRecipients)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/recipients/:recipientID/retry", middlewares, h.RetryRecipient)
+	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/retry-failed", middlewares, h.RetryFailedRecipients)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/recipients/:recipientID/cancel", middlewares, h.CancelRecipient)
 	h.register(router, fiber.MethodGet, "/v1/bulk-opt-outs", middlewares, h.IndexOptOuts)
 	h.register(router, fiber.MethodPost, "/v1/bulk-opt-outs", middlewares, h.StoreOptOut)
@@ -505,6 +506,40 @@ func (h *BulkCSVHandler) RetryRecipient(c fiber.Ctx) error {
 		return h.handleServiceError(c, ctxLogger, err, "cannot retry send recipient")
 	}
 	return h.responseOK(c, "recipient queued for retry", recipient)
+}
+
+// RetryFailedRecipients requeues every failed or expired recipient in a send.
+func (h *BulkCSVHandler) RetryFailedRecipients(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	sendID, err := uuid.Parse(c.Params("sendID"))
+	if err != nil {
+		return h.responseBadRequest(c, err)
+	}
+
+	result, err := h.service.RetryFailedRecipients(ctx, h.userIDFomContext(c), sendID)
+	if err != nil {
+		if stacktrace.GetCode(err) == repositories.ErrCodeConflict {
+			return h.responseConflict(c, "This batch is still sending. Wait for it to finish before retrying failed messages.")
+		}
+		return h.handleServiceError(c, ctxLogger, err, "cannot retry failed send recipients")
+	}
+
+	message := "no failed or expired messages to retry"
+	if result.RetriedCount > 0 {
+		message = fmt.Sprintf(
+			"%d of %d failed or expired messages queued for retry",
+			result.RetriedCount,
+			result.TotalFailed,
+		)
+	}
+
+	return h.responseOK(c, message, fiber.Map{
+		"retried_count": result.RetriedCount,
+		"total_failed":  result.TotalFailed,
+		"send":          result.Send,
+	})
 }
 
 // CancelRecipient cancels one queued or scheduled recipient.

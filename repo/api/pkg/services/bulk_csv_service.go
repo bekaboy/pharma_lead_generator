@@ -110,6 +110,13 @@ type BulkCSVSendResult struct {
 	Created bool                  `json:"created"`
 }
 
+// BulkCSVRetryFailedResult reports a bulk retry of failed or expired recipients.
+type BulkCSVRetryFailedResult struct {
+	Send         *entities.BulkCSVSend `json:"send"`
+	RetriedCount int                   `json:"retried_count"`
+	TotalFailed  int                   `json:"total_failed"`
+}
+
 // BulkCSVApplyContentFile identifies one file to update in a bulk apply.
 type BulkCSVApplyContentFile struct {
 	FileID   uuid.UUID `json:"id"`
@@ -1172,6 +1179,61 @@ func (s *BulkCSVService) RetryRecipient(ctx context.Context, userID entities.Use
 		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot refresh send [%s] after retry", send.ID))
 	}
 	return recipient, nil
+}
+
+// RetryFailedRecipients requeues every failed or expired recipient of a bulk
+// send. Successful, queued and cancelled recipients are never touched, so a
+// retry never duplicates a delivery that already went out.
+func (s *BulkCSVService) RetryFailedRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID) (*BulkCSVRetryFailedResult, error) {
+	ctx, span := s.tracer.Start(ctx)
+	defer span.End()
+
+	send, err := s.repository.LoadSend(ctx, userID, sendID)
+	if err != nil {
+		return nil, err
+	}
+	if send.CompletedAt == nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(
+			repositories.ErrCodeConflict,
+			"send [%s] is still in progress", sendID,
+		))
+	}
+
+	now := time.Now().UTC()
+	totalFailed := send.Failed
+
+	recipients, err := s.repository.RetryFailedRecipients(ctx, userID, sendID, now)
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot retry failed recipients for send [%s]", sendID))
+	}
+
+	result := &BulkCSVRetryFailedResult{
+		Send:         send,
+		RetriedCount: len(recipients),
+		TotalFailed:  totalFailed,
+	}
+	if len(recipients) == 0 {
+		return result, nil
+	}
+
+	for range recipients {
+		s.metrics.RecordRecipientStatus(ctx, entities.BulkCSVRecipientStatusQueued)
+	}
+
+	// Queued recipients move the send back to "sending" and clear its
+	// completion time inside RefreshSendCounts, so the worker can complete it
+	// again once the retried messages reach a terminal state.
+	send, err = s.repository.RefreshSendCounts(ctx, sendID, now)
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot refresh send [%s] after retry", sendID))
+	}
+	result.Send = send
+
+	if err := s.repository.UpdateFileMeta(ctx, userID, send.FileID, entities.BulkCSVStatusSending, &now); err != nil {
+		s.logger.Error(stacktrace.Propagate(err, "cannot mark CSV file [%s] as sending after retry", send.FileID))
+	}
+
+	return result, nil
 }
 
 // CancelRecipient cancels one recipient, including its unsent message when possible.

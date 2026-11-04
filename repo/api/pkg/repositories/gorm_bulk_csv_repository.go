@@ -55,6 +55,7 @@ type BulkCSVRepository interface {
 	IndexRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID, status string, limit int, offset int) ([]entities.BulkCSVSendRecipient, int64, error)
 	LoadRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID) (*entities.BulkCSVSendRecipient, error)
 	RetryRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSendRecipient, error)
+	RetryFailedRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID, timestamp time.Time) ([]entities.BulkCSVSendRecipient, error)
 	CancelRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSendRecipient, error)
 	UpdateRecipientByMessageID(ctx context.Context, userID entities.UserID, messageID uuid.UUID, status string, timestamp time.Time, lastError string) (*entities.BulkCSVSendRecipient, error)
 	UpsertOptOut(ctx context.Context, optOut *entities.BulkOptOut) error
@@ -731,6 +732,35 @@ func (r *gormBulkCSVRepository) RetryRecipient(ctx context.Context, userID entit
 		return nil, r.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(ErrCodeConflict, "bulk CSV recipient [%s] cannot be retried", recipientID))
 	}
 	return r.LoadRecipient(ctx, userID, recipientID)
+}
+
+// RetryFailedRecipients requeues every failed or expired recipient of a send
+// with a fresh message generation. Recipients that are still queued, scheduled
+// or were cancelled are left untouched, so a retry never resends a message that
+// is still in flight and never resurrects a recipient the operator cancelled.
+func (r *gormBulkCSVRepository) RetryFailedRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID, timestamp time.Time) ([]entities.BulkCSVSendRecipient, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	recipients := make([]entities.BulkCSVSendRecipient, 0)
+	err := r.db.WithContext(ctx).Raw(`
+		UPDATE bulk_csv_send_recipients
+		SET status = ?, generation = generation + 1, attempts = 0, message_id = NULL,
+			last_error = '', scheduled_at = ?, locked_at = NULL, locked_by = '', updated_at = ?
+		WHERE user_id = ? AND send_id = ? AND status IN (?, ?)
+		RETURNING *`,
+		entities.BulkCSVRecipientStatusQueued,
+		timestamp,
+		timestamp,
+		userID,
+		sendID,
+		entities.BulkCSVRecipientStatusFailed,
+		entities.BulkCSVRecipientStatusExpired,
+	).Scan(&recipients).Error
+	if err != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot retry failed recipients for send [%s]", sendID))
+	}
+	return recipients, nil
 }
 
 // CancelRecipient marks a recipient as cancelled.

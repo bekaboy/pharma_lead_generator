@@ -740,6 +740,9 @@ func (service *MessageService) getSendDelay(ctxLogger telemetry.Logger, eventPay
 
 	if params.Index > 0 && messagesPerMinute > 0 {
 		interval := time.Minute / time.Duration(messagesPerMinute)
+		if interval < time.Second {
+			interval = time.Second
+		}
 		delay := time.Duration(params.Index) * interval
 		ctxLogger.Info(fmt.Sprintf("message [%s] bulk index [%d] rate-based delay [%s]", eventPayload.MessageID, params.Index, delay))
 		return delay
@@ -1333,7 +1336,6 @@ func (service *MessageService) createMessageSendRetryEvent(source string, payloa
 	return service.createEvent(events.EventTypeMessageSendRetry, source, payload)
 }
 
-
 // WorkspaceStats holds aggregated statistics for a workspace.
 type WorkspaceStats struct {
 	OrgsActive       int `json:"orgs_active"`
@@ -1390,4 +1392,3 @@ func (service *MessageService) GetWebhookTest(ctx context.Context, userID entiti
 
 	return payloads, nil
 }
-

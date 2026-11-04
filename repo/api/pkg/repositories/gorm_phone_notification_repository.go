@@ -362,7 +362,7 @@ func (repository *gormPhoneNotificationRepository) Schedule(
 
 		if err == nil {
 			rateLimitedAt := lastNotification.ScheduledAt.Add(
-				time.Duration(60/messagesPerMinute) * time.Second,
+				notificationInterval(messagesPerMinute),
 			)
 
 			nextCandidate := repository.maxTime(notification.ScheduledAt, rateLimitedAt)
@@ -392,6 +392,18 @@ func (repository *gormPhoneNotificationRepository) Schedule(
 	}
 
 	return nil
+}
+
+// notificationInterval returns the minimum spacing between two notifications
+// for a phone allowed to send messagesPerMinute messages per minute. The one
+// second floor keeps a phone configured above 60/min from scheduling a whole
+// batch for the same instant, which would defeat the per-phone rate limit.
+func notificationInterval(messagesPerMinute uint) time.Duration {
+	interval := time.Minute / time.Duration(messagesPerMinute)
+	if interval < time.Second {
+		return time.Second
+	}
+	return interval
 }
 
 // resolveScheduledAt returns the next time the notification is allowed to be sent.
