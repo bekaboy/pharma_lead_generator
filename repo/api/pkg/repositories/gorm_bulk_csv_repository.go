@@ -743,20 +743,44 @@ func (r *gormBulkCSVRepository) RetryFailedRecipients(ctx context.Context, userI
 	defer span.End()
 
 	recipients := make([]entities.BulkCSVSendRecipient, 0)
-	err := r.db.WithContext(ctx).Raw(`
-		UPDATE bulk_csv_send_recipients
-		SET status = ?, generation = generation + 1, attempts = 0, message_id = NULL,
-			last_error = '', scheduled_at = ?, locked_at = NULL, locked_by = '', updated_at = ?
-		WHERE user_id = ? AND send_id = ? AND status IN (?, ?)
-		RETURNING *`,
-		entities.BulkCSVRecipientStatusQueued,
-		timestamp,
-		timestamp,
-		userID,
-		sendID,
-		entities.BulkCSVRecipientStatusFailed,
-		entities.BulkCSVRecipientStatusExpired,
-	).Scan(&recipients).Error
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// A recipient may have replied STOP after the batch was created. Retire
+		// those instead of retrying them, so a retry can never override the
+		// opt-out list that the original send respected.
+		if err := tx.Exec(`
+			UPDATE bulk_csv_send_recipients AS r
+			SET status = ?, last_error = ?, scheduled_at = NULL, locked_at = NULL, locked_by = '', updated_at = ?
+			WHERE r.user_id = ? AND r.send_id = ? AND r.status IN (?, ?)
+				AND EXISTS (
+					SELECT 1 FROM bulk_opt_outs AS o
+					WHERE o.user_id = r.user_id AND o.phone_number = r.phone_number
+				)`,
+			entities.BulkCSVRecipientStatusCancelled,
+			"recipient opted out",
+			timestamp,
+			userID,
+			sendID,
+			entities.BulkCSVRecipientStatusFailed,
+			entities.BulkCSVRecipientStatusExpired,
+		).Error; err != nil {
+			return err
+		}
+
+		return tx.Raw(`
+			UPDATE bulk_csv_send_recipients
+			SET status = ?, generation = generation + 1, attempts = 0, message_id = NULL,
+				last_error = '', scheduled_at = ?, locked_at = NULL, locked_by = '', updated_at = ?
+			WHERE user_id = ? AND send_id = ? AND status IN (?, ?)
+			RETURNING *`,
+			entities.BulkCSVRecipientStatusQueued,
+			timestamp,
+			timestamp,
+			userID,
+			sendID,
+			entities.BulkCSVRecipientStatusFailed,
+			entities.BulkCSVRecipientStatusExpired,
+		).Scan(&recipients).Error
+	})
 	if err != nil {
 		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot retry failed recipients for send [%s]", sendID))
 	}

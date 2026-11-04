@@ -533,6 +533,14 @@ func (h *BulkCSVHandler) RetryFailedRecipients(c fiber.Ctx) error {
 			result.RetriedCount,
 			result.TotalFailed,
 		)
+		if skipped := result.TotalFailed - result.RetriedCount; skipped > 0 {
+			message = fmt.Sprintf(
+				"%d of %d failed or expired messages queued for retry (%d skipped because they opted out)",
+				result.RetriedCount,
+				result.TotalFailed,
+				skipped,
+			)
+		}
 	}
 
 	return h.responseOK(c, message, fiber.Map{
