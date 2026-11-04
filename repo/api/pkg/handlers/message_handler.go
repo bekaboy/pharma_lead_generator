@@ -534,9 +534,9 @@ func (h *MessageHandler) RetryMessage(c fiber.Ctx) error {
 		case stacktrace.GetCode(err) == repositories.ErrCodeNotFound:
 			return h.responseNotFound(c, fmt.Sprintf("cannot find message with ID [%s]", messageID))
 		case errors.Is(err, services.ErrSenderNotRegistered):
-			return h.responseUnprocessable(c, err)
+			return h.responseUnprocessable(c, errors.New("the sender phone for this message is not registered on this account. Pair the phone in the Android app, then retry."))
 		case stacktrace.GetCode(err) == repositories.ErrCodeConflict:
-			return h.responseUnprocessable(c, err)
+			return h.responseUnprocessable(c, errors.New("only failed or expired messages can be retried. Refresh the messages list and try again."))
 		default:
 			msg := fmt.Sprintf("cannot retry message with ID [%s] for user with ID [%s]", messageID, userID)
 			ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))

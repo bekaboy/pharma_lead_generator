@@ -343,10 +343,16 @@ func (repository *gormPhoneNotificationRepository) Schedule(
 			return stacktrace.NewError("phone [%s] does not exist while scheduling notification", notification.PhoneID)
 		}
 
-		lastNotification := new(entities.PhoneNotification)
+		// Anchor the rate limit on notifications that are due at or before this
+		// notification's own time. Reading the newest row unconditionally used
+		// to let a message scheduled for a future date push every immediate
+		// message behind it, which stalled the phone for hours.
+		desiredAt := repository.resolveScheduledAt(schedule, now)
 
+		lastNotification := new(entities.PhoneNotification)
 		err := tx.WithContext(ctx).
 			Where("phone_id = ? AND status <> ?", notification.PhoneID, entities.PhoneNotificationStatusCancelled).
+			Where("scheduled_at <= ?", desiredAt).
 			Order("scheduled_at desc").
 			First(lastNotification).
 			Error
@@ -358,16 +364,15 @@ func (repository *gormPhoneNotificationRepository) Schedule(
 			)
 		}
 
-		notification.ScheduledAt = repository.resolveScheduledAt(schedule, now)
-
+		var lastScheduledAt *time.Time
 		if err == nil {
-			rateLimitedAt := lastNotification.ScheduledAt.Add(
-				notificationInterval(messagesPerMinute),
-			)
-
-			nextCandidate := repository.maxTime(notification.ScheduledAt, rateLimitedAt)
-			notification.ScheduledAt = repository.resolveScheduledAt(schedule, nextCandidate)
+			lastScheduledAt = &lastNotification.ScheduledAt
 		}
+
+		notification.ScheduledAt = repository.resolveScheduledAt(
+			schedule,
+			nextScheduledAt(desiredAt, lastScheduledAt, messagesPerMinute),
+		)
 
 		if err = tx.WithContext(ctx).Create(notification).Error; err != nil {
 			return stacktrace.Propagate(
@@ -406,6 +411,21 @@ func notificationInterval(messagesPerMinute uint) time.Duration {
 	return interval
 }
 
+// nextScheduledAt returns the earliest time a notification may be sent, given
+// the desired time and the latest notification scheduled at or before it. A nil
+// lastScheduledAt means the new notification is the first in its time slot.
+func nextScheduledAt(desiredAt time.Time, lastScheduledAt *time.Time, messagesPerMinute uint) time.Time {
+	if lastScheduledAt == nil {
+		return desiredAt
+	}
+
+	rateLimitedAt := lastScheduledAt.Add(notificationInterval(messagesPerMinute))
+	if rateLimitedAt.After(desiredAt) {
+		return rateLimitedAt
+	}
+	return desiredAt
+}
+
 // resolveScheduledAt returns the next time the notification is allowed to be sent.
 // If no schedule is attached, the provided time is returned unchanged in UTC.
 func (repository *gormPhoneNotificationRepository) resolveScheduledAt(
@@ -417,14 +437,6 @@ func (repository *gormPhoneNotificationRepository) resolveScheduledAt(
 	}
 
 	return schedule.ResolveScheduledAt(current)
-}
-
-// maxTime returns the greater of the two time.Time.
-func (repository *gormPhoneNotificationRepository) maxTime(a, b time.Time) time.Time {
-	if a.After(b) {
-		return a
-	}
-	return b
 }
 
 // insert stores a single phone notification.

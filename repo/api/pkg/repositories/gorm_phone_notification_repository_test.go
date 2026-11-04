@@ -26,3 +26,52 @@ func TestNotificationInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestNextScheduledAt(t *testing.T) {
+	base := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
+	last := func(offset time.Duration) *time.Time {
+		value := base.Add(offset)
+		return &value
+	}
+
+	tests := map[string]struct {
+		desiredAt         time.Time
+		lastScheduledAt   *time.Time
+		messagesPerMinute uint
+		expected          time.Time
+	}{
+		// No earlier notification means the desired time is allowed as is.
+		"first notification in the slot": {
+			desiredAt:         base,
+			lastScheduledAt:   nil,
+			messagesPerMinute: 60,
+			expected:          base,
+		},
+		// The next message waits one interval behind the previous one.
+		"spaced behind the previous notification": {
+			desiredAt:         base,
+			lastScheduledAt:   last(0),
+			messagesPerMinute: 60,
+			expected:          base.Add(time.Second),
+		},
+		// A gap larger than the interval is preserved, not compressed.
+		"desired time already after the rate limit": {
+			desiredAt:         base.Add(30 * time.Second),
+			lastScheduledAt:   last(0),
+			messagesPerMinute: 60,
+			expected:          base.Add(30 * time.Second),
+		},
+		"rate limit scales with messages per minute": {
+			desiredAt:         base,
+			lastScheduledAt:   last(0),
+			messagesPerMinute: 10,
+			expected:          base.Add(6 * time.Second),
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.expected, nextScheduledAt(test.desiredAt, test.lastScheduledAt, test.messagesPerMinute))
+		})
+	}
+}
