@@ -86,6 +86,19 @@ func main() {
 	}
 	// Auto-refresh staff cache every 5 minutes to pick up manual DB changes.
 	authorizer.StartAutoRefresh(context.Background())
+
+	// Seed default channel templates for each workspace.
+	workspaces, err := supabase.ListWorkspaces(context.Background())
+	if err != nil {
+		log.Printf("could not list workspaces for template seeding: %v", err)
+	} else {
+		for _, w := range workspaces {
+			if err := supabase.EnsureDefaultTemplates(context.Background(), w.ID, w.OwnerTelegramID); err != nil {
+				log.Printf("could not seed templates for workspace %s: %v", w.Name, err)
+			}
+		}
+	}
+
 	if len(authz.ParseIDList(cfg.AdminIDs)) == 0 {
 		log.Println("WARNING: ADMIN_TELEGRAM_IDS is not set; admin commands are unavailable")
 	}
