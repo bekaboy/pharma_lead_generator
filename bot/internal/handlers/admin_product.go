@@ -423,7 +423,7 @@ func (h *AdminHandler) handleProductAdd(c tb.Context) error {
 		// Fall back to a name search, since typing a 12-character id for a
 		// quick entry is friction the operator does not need.
 		found, searchErr := h.supabase.FindCompanies(ctx, services.CompanyQuery{
-			Search: a[0], Offset: 0, Limit: 1,
+			WorkspaceID: h.workspaceID(c), Search: a[0], Offset: 0, Limit: 1,
 		})
 		if searchErr != nil || found.Empty() {
 			return c.Send(fmt.Sprintf("No organisation matches %q.", a[0]))

@@ -370,5 +370,5 @@ func (h *AdminHandler) handleImportCallback(c tb.Context, data string) error {
 
 // orgFor resolves the organisation the operator is working on.
 func (h *AdminHandler) orgFor(ctx context.Context, c tb.Context) (*services.Company, bool) {
-	return orgContext(ctx, c, h.supabase, h.fsm, h.orgPicker())
+	return orgContext(ctx, c, h.supabase, h.fsm, h.orgPicker(c))
 }

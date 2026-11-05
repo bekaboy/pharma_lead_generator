@@ -154,7 +154,11 @@ func EditableCompanyFields() []string {
 //
 // Fields absent from updates are left alone. A field set to an empty string
 // clears it, which is how an operator removes a stale TIN or address.
-func (c *SupabaseClient) UpdateCompanyProfile(ctx context.Context, companyID string, byAdmin int64, updates map[string]string) (int, error) {
+func (c *SupabaseClient) UpdateCompanyProfile(ctx context.Context, workspaceID, companyID string, byAdmin int64, updates map[string]string) (int, error) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		return 0, fmt.Errorf("no workspace: refusing to update an organisation outside a tenant")
+	}
 	if len(updates) == 0 {
 		return 0, nil
 	}
@@ -213,13 +217,14 @@ func (c *SupabaseClient) UpdateCompanyProfile(ctx context.Context, companyID str
 	sort.Strings(columns)
 
 	setClause := make([]string, 0, len(columns))
-	args := []any{companyID}
+	args := []any{companyID, workspaceID}
 	for i, column := range columns {
 		args = append(args, values[column])
-		setClause = append(setClause, fmt.Sprintf("%s = $%d", column, i+2))
+		setClause = append(setClause, fmt.Sprintf("%s = $%d", column, i+3))
 	}
 
-	query := "UPDATE companies SET " + strings.Join(setClause, ", ") + " WHERE id = $1 AND deleted_at IS NULL"
+	query := "UPDATE companies SET " + strings.Join(setClause, ", ") +
+		" WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL"
 	tag, err := c.pool.Exec(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -354,7 +359,14 @@ func GenerateInviteCode(n int) (string, error) {
 // the owner to bind a chat first; this variant issues a code immediately so the
 // organisation is addressable the moment it is created, which is what an
 // admin-driven workflow needs.
-func (c *SupabaseClient) CreateCompanyForAdmin(ctx context.Context, name string, byAdmin int64) (*Company, error) {
+func (c *SupabaseClient) CreateCompanyForAdmin(ctx context.Context, workspaceID, name string, byAdmin int64) (*Company, error) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		// companies.workspace_id is NOT NULL with no default. Without this
+		// guard the insert fails with SQLSTATE 23502, which names a column
+		// rather than the missing tenant and is not actionable for an operator.
+		return nil, fmt.Errorf("no workspace: refusing to create an organisation outside a tenant")
+	}
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("company name is required")
@@ -365,13 +377,17 @@ func (c *SupabaseClient) CreateCompanyForAdmin(ctx context.Context, name string,
 
 	// A duplicate name is almost always the same distributor entered twice, so
 	// it is rejected rather than silently creating two orgs the operator then
-	// has to tell apart. The comparison is case-insensitive.
+	// has to tell apart. The comparison is case-insensitive and scoped to the
+	// workspace: two admins may legitimately have a distributor with the same
+	// name, and idx_companies_workspace_name allows it.
 	var existingID string
 	err := c.pool.QueryRow(ctx, `
 		SELECT id FROM companies
-		 WHERE lower(btrim(name)) = lower($1) AND deleted_at IS NULL
+		 WHERE lower(btrim(name)) = lower($1)
+		   AND workspace_id = $2
+		   AND deleted_at IS NULL
 		 LIMIT 1
-	`, name).Scan(&existingID)
+	`, name, workspaceID).Scan(&existingID)
 	if err == nil {
 		return nil, fmt.Errorf("an organisation named %q already exists (%s)", name, existingID)
 	}
@@ -395,10 +411,10 @@ func (c *SupabaseClient) CreateCompanyForAdmin(ctx context.Context, name string,
 		// index, and GetCompanyForChat matches on the id, so an unbound
 		// organisation is invisible to that lookup either way.
 		err = c.pool.QueryRow(ctx, `
-			INSERT INTO companies (name, telegram_chat_id, invite_code, notes, status)
-			VALUES ($1, NULL, $2, '', $3)
+			INSERT INTO companies (name, telegram_chat_id, invite_code, notes, status, workspace_id)
+			VALUES ($1, NULL, $2, '', $3, $4)
 			RETURNING id, name, COALESCE(telegram_chat_id, 0), api_key, invite_code, created_at
-		`, name, code, CompanyPending).Scan(
+		`, name, code, CompanyPending, workspaceID).Scan(
 			&comp.ID, &comp.Name, &comp.TelegramChatID, &comp.APIKey, &comp.InviteCode, &comp.CreatedAt)
 		if err == nil {
 			break

@@ -165,7 +165,7 @@ func (h *AdminHandler) handleOrgTypeCallback(c tb.Context, data string) error {
 		if state.Step != setupFieldIndex("org_type") {
 			return c.Respond(&tb.CallbackResponse{Text: "That question is not open.", ShowAlert: true})
 		}
-		if _, err := h.supabase.UpdateCompanyProfile(ctx, companyID, userID, map[string]string{
+		if _, err := h.supabase.UpdateCompanyProfile(ctx, h.workspaceID(c), companyID, userID, map[string]string{
 			"org_type": orgType,
 		}); err != nil {
 			return c.Respond(&tb.CallbackResponse{Text: "❌ " + err.Error()})
@@ -188,7 +188,7 @@ func (h *AdminHandler) handleOrgTypeCallback(c tb.Context, data string) error {
 		if state.Data["field"] != "org_type" {
 			return c.Respond(&tb.CallbackResponse{Text: "That field is not open.", ShowAlert: true})
 		}
-		if _, err := h.supabase.UpdateCompanyProfile(ctx, companyID, userID, map[string]string{
+		if _, err := h.supabase.UpdateCompanyProfile(ctx, h.workspaceID(c), companyID, userID, map[string]string{
 			"org_type": orgType,
 		}); err != nil {
 			return c.Respond(&tb.CallbackResponse{Text: "❌ " + err.Error()})
@@ -245,7 +245,7 @@ func (h *AdminHandler) handleOrgEditFieldStep(c tb.Context, ctx context.Context,
 		return c.Send("❌ That is too long (max 2000 characters).")
 	}
 
-	if _, err := h.supabase.UpdateCompanyProfile(ctx, companyID, userID, map[string]string{
+	if _, err := h.supabase.UpdateCompanyProfile(ctx, h.workspaceID(c), companyID, userID, map[string]string{
 		field.key: value,
 	}); err != nil {
 		if errors.Is(err, services.ErrNotFound) {

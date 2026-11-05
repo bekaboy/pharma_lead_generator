@@ -207,6 +207,7 @@ func (h *AdminHandler) resumeOnboarding(c tb.Context, ctx context.Context) error
 // The question answers are already in Postgres; only the cursor was lost.
 func (h *AdminHandler) resumeIncompleteProfile(c tb.Context, ctx context.Context) error {
 	page, err := h.supabase.FindCompanies(ctx, services.CompanyQuery{
+		WorkspaceID:       h.workspaceID(c),
 		ProfileIncomplete: true,
 		IncludeSuspended:  true,
 		Limit:             20,
@@ -261,7 +262,7 @@ func (h *AdminHandler) startCompanySetup(c tb.Context, companyID string) error {
 	}
 	if step < 0 {
 		h.fsm.ClearState(ctx, c.Sender().ID)
-		_ = h.supabase.MarkCompanyProfileComplete(ctx, companyID, c.Sender().ID)
+		_ = h.supabase.MarkCompanyProfileComplete(ctx, h.workspaceID(c), companyID, c.Sender().ID)
 		inlineRow(markup,
 			tb.Btn{Text: "✏️ Edit details", Data: "orge:" + services.ShortID(companyID) + ":menu"},
 			tb.Btn{Text: "🏠 Dashboard", Data: dashHome},
@@ -309,6 +310,10 @@ func firstMissingSetupStep(p *services.CompanyProfile) int {
 func (h *AdminHandler) handleOrgSetupStep(c tb.Context, text string) error {
 	ctx := context.Background()
 	userID := c.Sender().ID
+	ws, ok := h.requireWorkspace(c)
+	if !ok {
+		return nil
+	}
 
 	state, err := h.fsm.GetState(ctx, userID)
 	if err != nil || state == nil {
@@ -338,7 +343,7 @@ func (h *AdminHandler) handleOrgSetupStep(c tb.Context, text string) error {
 			return c.Send("❌ " + err.Error())
 		}
 
-		comp, err := h.supabase.CreateCompanyForAdmin(ctx, name, userID)
+		comp, err := h.supabase.CreateCompanyForAdmin(ctx, ws, name, userID)
 		if err != nil {
 			return c.Send("❌ " + err.Error())
 		}
@@ -400,7 +405,7 @@ func (h *AdminHandler) handleOrgSetupStep(c tb.Context, text string) error {
 			return c.Send("❌ "+err.Error(), setupQuestionKeyboard(step), tb.ModeMarkdown)
 		}
 		value := strings.TrimSpace(text)
-		if _, err := h.supabase.UpdateCompanyProfile(ctx, companyID, userID, map[string]string{
+		if _, err := h.supabase.UpdateCompanyProfile(ctx, ws, companyID, userID, map[string]string{
 			field.key: value,
 		}); err != nil {
 			return c.Send("❌ Could not save " + field.label + ": " + err.Error())
@@ -464,7 +469,7 @@ func (h *AdminHandler) finishCompanySetup(c tb.Context, ctx context.Context, use
 	if err != nil {
 		return c.Send("✅ Setup finished, but the summary could not be loaded: " + err.Error())
 	}
-	_ = h.supabase.MarkCompanyProfileComplete(ctx, companyID, userID)
+	_ = h.supabase.MarkCompanyProfileComplete(ctx, h.workspaceID(c), companyID, userID)
 
 	markup := &tb.ReplyMarkup{}
 	inlineRow(markup,

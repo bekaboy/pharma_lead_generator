@@ -242,7 +242,7 @@ func (h *CompanyHandler) attachProductPhoto(c tb.Context, ctx context.Context, c
 	productShort := h.fsm.ActiveProductShort(ctx, c.Sender().ID)
 	if productShort == "" {
 		return c.Send("🖼 Open a product first — use *Products* on an organisation — then attach the photo.",
-			h.pickerOrDefault())
+			h.pickerOrDefault(c))
 	}
 
 	product, err := h.supabase.ProductByShortID(ctx, h.admin.workspaceID(c), productShort)
@@ -411,24 +411,26 @@ func sniffImageMIME(data []byte) string {
 
 // orgFor resolves the organisation the operator is working on.
 func (h *CompanyHandler) orgFor(ctx context.Context, c tb.Context) (*services.Company, bool) {
-	return orgContext(ctx, c, h.supabase, h.fsm, h.pickerOrDefault())
+	return orgContext(ctx, c, h.supabase, h.fsm, h.pickerOrDefault(c))
 }
 
 // pickerOrDefault lets the company-side handlers reuse the admin organisation
 // picker. It falls back to onboarding buttons when no admin handler is attached,
 // which is the standalone-company configuration.
-func (h *CompanyHandler) pickerOrDefault() *tb.ReplyMarkup {
+func (h *CompanyHandler) pickerOrDefault(c tb.Context) *tb.ReplyMarkup {
 	if h.admin == nil {
 		return onboardingButtons()
 	}
-	return h.admin.orgPicker()
+	return h.admin.orgPicker(c)
 }
 
 // orgPicker offers the organisations as buttons, so "which organisation is this
 // for" is answered by pressing one rather than by recalling a short id.
-func (h *AdminHandler) orgPicker() *tb.ReplyMarkup {
+func (h *AdminHandler) orgPicker(c tb.Context) *tb.ReplyMarkup {
 	ctx := context.Background()
-	page, err := h.supabase.FindCompanies(ctx, services.CompanyQuery{Limit: 20})
+	page, err := h.supabase.FindCompanies(ctx, services.CompanyQuery{
+		WorkspaceID: h.workspaceID(c), Limit: 20,
+	})
 	if err != nil || page.Empty() {
 		return onboardingButtons()
 	}

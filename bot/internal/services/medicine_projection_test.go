@@ -55,6 +55,19 @@ func TestProjectionAndScanAgree(t *testing.T) {
 	}
 }
 
+// The channel post template renders {{Brand}}, {{GenericName}} and {{Strength}},
+// so the grouped offer projection must carry them. It is assembled with a
+// format string, which the literal scan below deliberately skips, so the
+// columns are asserted here instead.
+func TestGroupedOfferProjectionKeepsChannelDetail(t *testing.T) {
+	for _, col := range []string{"brand", "generic_name", "strength"} {
+		if !strings.Contains(groupedOfferColumns, col) {
+			t.Errorf("groupedOfferColumns is missing %q; "+
+				"a channel post would render an empty placeholder", col)
+		}
+	}
+}
+
 // Any other SELECT over the medicines table must be reviewed deliberately: it is
 // either a different shape on purpose, or the same omission again.
 func TestNoCatalogueSelectDropsPharmaceuticalColumns(t *testing.T) {

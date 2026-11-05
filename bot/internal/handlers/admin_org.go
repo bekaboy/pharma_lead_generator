@@ -91,6 +91,7 @@ func (h *AdminHandler) renderOrgsPageWithNotice(c tb.Context, notice, search, fi
 	ctx := context.Background()
 
 	page, err := h.supabase.FindCompanies(ctx, services.CompanyQuery{
+		WorkspaceID:      h.workspaceID(c),
 		Search:           search,
 		Status:           filter,
 		IncludeSuspended: include,
@@ -263,7 +264,7 @@ func (h *AdminHandler) orgSetField(c tb.Context, comp *services.Company, rest []
 	// Join the remainder so a value containing spaces is preserved.
 	value := strings.TrimSpace(strings.Join(rest[1:], " "))
 
-	if _, err := h.supabase.UpdateCompanyProfile(ctx, comp.ID, c.Sender().ID,
+	if _, err := h.supabase.UpdateCompanyProfile(ctx, h.workspaceID(c), comp.ID, c.Sender().ID,
 		map[string]string{field: value}); err != nil {
 		if errors.Is(err, services.ErrNotFound) {
 			return c.Send("That organisation no longer exists.")
@@ -376,9 +377,13 @@ func (h *AdminHandler) handleOrgNewCommand(c tb.Context) error {
 	}
 
 	ctx := context.Background()
+	ws, ok := h.requireWorkspace(c)
+	if !ok {
+		return nil
+	}
 	name := strings.Join(a, " ")
 
-	comp, err := h.supabase.CreateCompanyForAdmin(ctx, name, c.Sender().ID)
+	comp, err := h.supabase.CreateCompanyForAdmin(ctx, ws, name, c.Sender().ID)
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			return c.Send("❌ " + err.Error())
@@ -418,6 +423,7 @@ func (h *AdminHandler) renderLicenceList(c tb.Context, offset int, hasLicense bo
 	}
 
 	query := services.CompanyQuery{
+		WorkspaceID:      h.workspaceID(c),
 		IncludeSuspended: true,
 		Offset:           offset,
 		Limit:            services.DefaultPageSize,

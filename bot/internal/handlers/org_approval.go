@@ -41,7 +41,8 @@ func (h *AdminHandler) renderPendingPage(c tb.Context, ctx context.Context, noti
 		offset = 0
 	}
 	page, err := h.supabase.FindCompanies(ctx, services.CompanyQuery{
-		Status: services.CompanyPending, Offset: offset, Limit: services.DefaultPageSize,
+		WorkspaceID: h.workspaceID(c),
+		Status:      services.CompanyPending, Offset: offset, Limit: services.DefaultPageSize,
 	})
 	if err != nil {
 		return Screen{

@@ -120,15 +120,19 @@ func FormatDatePtr(t *time.Time) string {
 // said they were done" and "every optional column happens to be filled" are
 // different claims: a distributor legitimately has no website, and a wizard
 // that refused to complete without one would just be skipped every time.
-func (c *SupabaseClient) MarkCompanyProfileComplete(ctx context.Context, companyID string, byAdmin int64) error {
+func (c *SupabaseClient) MarkCompanyProfileComplete(ctx context.Context, workspaceID, companyID string, byAdmin int64) error {
+	workspaceID = strings.TrimSpace(workspaceID)
+	if workspaceID == "" {
+		return fmt.Errorf("no workspace: refusing to update an organisation outside a tenant")
+	}
 	// No updated_at: the companies table belongs to the httpSMS API, whose GORM
 	// model has never had that column, and the bot's migration used CREATE TABLE
 	// IF NOT EXISTS so it never added one either. created_at is the only
 	// timestamp this table has.
 	_, err := c.pool.Exec(ctx, `
 		UPDATE companies SET profile_complete = true
-		 WHERE id = $1 AND deleted_at IS NULL
-	`, companyID)
+		 WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL
+	`, companyID, workspaceID)
 	if err != nil {
 		return err
 	}

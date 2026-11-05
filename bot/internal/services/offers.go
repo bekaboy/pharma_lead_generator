@@ -212,9 +212,9 @@ func ValidSenderOrgType(orgType string) bool {
 
 // OfferGroup is a group of offers for channel posting.
 type OfferGroup struct {
-	GroupKey string
+	GroupKey   string
 	GroupLabel string
-	Offers []Offer
+	Offers     []Offer
 }
 
 // ChannelInventoryFilter defines inventory-aware filtering for channel posts.
@@ -241,6 +241,16 @@ type GroupedOffersResult struct {
 	Total  int
 }
 
+// groupedOfferColumns is the projection for ListApprovedOffersGrouped. It is a
+// package-level constant so the catalogue projection test can assert it keeps
+// the pharmaceutical detail that channel posts render.
+const groupedOfferColumns = `m.id::text, m.name, co.name, co.id::text, m.product_type,
+		COALESCE(m.brand,''), COALESCE(m.generic_name,''), COALESCE(m.strength,''),
+		COALESCE(m.price, 0)::float8, COALESCE(m.bulk_price, 0)::float8,
+		m.units_per_box, m.boxes_per_carton,
+		m.category, m.manufacturer, m.dosage_form, m.rx_required,
+		m.stock_qty, m.expiry_date, m.updated_at`
+
 // ListApprovedOffersGrouped returns approved products grouped by a field for channel posting.
 func (c *SupabaseClient) ListApprovedOffersGrouped(ctx context.Context, workspaceID, companyID string, limit int, grouping ChannelGroupingConfig, inventory ChannelInventoryFilter) (GroupedOffersResult, error) {
 	if strings.TrimSpace(workspaceID) == "" {
@@ -255,11 +265,11 @@ func (c *SupabaseClient) ListApprovedOffersGrouped(ctx context.Context, workspac
 
 	// Validate grouping field
 	validFields := map[string]string{
-		"category":      "m.category",
-		"manufacturer":  "m.manufacturer",
-		"dosage_form":   "m.dosage_form",
-		"rx_required":   "CASE WHEN m.rx_required THEN 'Rx' ELSE 'OTC' END",
-		"product_type":  "m.product_type",
+		"category":     "m.category",
+		"manufacturer": "m.manufacturer",
+		"dosage_form":  "m.dosage_form",
+		"rx_required":  "CASE WHEN m.rx_required THEN 'Rx' ELSE 'OTC' END",
+		"product_type": "m.product_type",
 	}
 	groupCol, ok := validFields[grouping.ByField]
 	if !ok {
@@ -310,23 +320,14 @@ func (c *SupabaseClient) ListApprovedOffersGrouped(ctx context.Context, workspac
 	whereClause := strings.Join(where, " AND ")
 
 	// Build the query with grouping
-	selectCols := `
-		m.id::text, m.name, co.name, co.id::text, m.product_type,
-		COALESCE(m.brand,''), COALESCE(m.generic_name,''), COALESCE(m.strength,''),
-		COALESCE(m.price, 0)::float8, COALESCE(m.bulk_price, 0)::float8,
-		m.units_per_box, m.boxes_per_carton,
-		m.category, m.manufacturer, m.dosage_form, m.rx_required,
-		m.stock_qty, m.expiry_date, m.updated_at
-	`
-
 	query := fmt.Sprintf(`
-		SELECT %s, %s as group_key
+		SELECT `+groupedOfferColumns+`, %s as group_key
 		  FROM medicines m
 		  JOIN companies co ON co.id = m.company_id AND co.deleted_at IS NULL
 		 WHERE %s
 		 ORDER BY %s, %s
 		 LIMIT $%d
-	`, selectCols, groupCol, whereClause, groupCol, sortClause, argIdx)
+	`, groupCol, whereClause, groupCol, sortClause, argIdx)
 
 	args = append(args, limit)
 
@@ -338,13 +339,13 @@ func (c *SupabaseClient) ListApprovedOffersGrouped(ctx context.Context, workspac
 
 	type rawOffer struct {
 		Offer
-		Category      string
-		Manufacturer  string
-		DosageForm    string
-		RxRequired    bool
-		StockQty      int
-		ExpiryDate    *time.Time
-		GroupKey      string
+		Category     string
+		Manufacturer string
+		DosageForm   string
+		RxRequired   bool
+		StockQty     int
+		ExpiryDate   *time.Time
+		GroupKey     string
 	}
 
 	groupMap := make(map[string]*OfferGroup)

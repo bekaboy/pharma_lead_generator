@@ -158,8 +158,9 @@ func (h *AdminHandler) startProductCreateFor(c tb.Context, orgRef, promotionStat
 
 func (h *AdminHandler) renderNewProductOrgPicker(c tb.Context, offset int) error {
 	page, err := h.supabase.FindCompanies(context.Background(), services.CompanyQuery{
-		Offset: offset,
-		Limit:  callbackPageSize,
+		WorkspaceID: h.workspaceID(c),
+		Offset:      offset,
+		Limit:       callbackPageSize,
 	})
 	if err != nil {
 		return Screen{Text: "❌ Could not load organisations.", Markup: errorButtons(dashNewProduct)}.Send(c)

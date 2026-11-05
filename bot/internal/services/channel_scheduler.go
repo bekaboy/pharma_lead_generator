@@ -40,7 +40,7 @@ func (s *ChannelScheduler) Start(ctx context.Context) error {
 
 	for _, p := range posts {
 		if err := s.schedulePost(ctx, p); err != nil {
-			log.Printf("schedule post %s (%s): %v", p.Name, p.ID, err)
+			log.Printf("schedule post %s (%d): %v", p.Name, p.ID, err)
 		}
 	}
 
@@ -67,7 +67,7 @@ func (s *ChannelScheduler) schedulePost(ctx context.Context, p ScheduledPost) er
 		runCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		if err := s.runScheduledPost(runCtx, p.ID); err != nil {
-			log.Printf("scheduled post %s (%s) failed: %v", p.Name, p.ID, err)
+			log.Printf("scheduled post %s (%d) failed: %v", p.Name, p.ID, err)
 		}
 	})
 	if err != nil {
@@ -88,7 +88,7 @@ func (s *ChannelScheduler) scheduleOneTime(ctx context.Context, p ScheduledPost)
 			runCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
 			if err := s.runScheduledPost(runCtx, p.ID); err != nil {
-				log.Printf("scheduled post %s (%s) failed: %v", p.Name, p.ID, err)
+				log.Printf("scheduled post %s (%d) failed: %v", p.Name, p.ID, err)
 			}
 		}()
 		return nil
@@ -100,7 +100,7 @@ func (s *ChannelScheduler) scheduleOneTime(ctx context.Context, p ScheduledPost)
 		runCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		if err := s.runScheduledPost(runCtx, p.ID); err != nil {
-			log.Printf("scheduled post %s (%s) failed: %v", p.Name, p.ID, err)
+			log.Printf("scheduled post %s (%d) failed: %v", p.Name, p.ID, err)
 		}
 	})
 	return nil
@@ -178,8 +178,8 @@ func (s *ChannelScheduler) runScheduledPost(ctx context.Context, scheduledID int
 	}
 
 	var (
-		posted  []string
-		failed  []string
+		posted []string
+		failed []string
 	)
 	for _, target := range activeTargets {
 		messageID, postID, err := s.poster.PostCard(ctx, target, offerIDs(offers), card, batchID, p.CreatedBy)
@@ -202,7 +202,7 @@ func (s *ChannelScheduler) runScheduledPost(ctx context.Context, scheduledID int
 	}
 
 	updates := map[string]any{
-		"last_run_at": now,
+		"last_run_at":   now,
 		"last_batch_id": batchID,
 		"status":        p.Status,
 		"next_run_at":   nextRun,
@@ -215,7 +215,7 @@ func (s *ChannelScheduler) runScheduledPost(ctx context.Context, scheduledID int
 	if len(posted) == 0 {
 		return s.markError(ctx, p, "all targets failed: "+strings.Join(failed, "; "))
 	}
-	log.Printf("scheduled post %s (%s) posted to %d targets, batch %s", p.Name, scheduledID, len(posted), batchID)
+	log.Printf("scheduled post %s (%d) posted to %d targets, batch %s", p.Name, scheduledID, len(posted), batchID)
 	return nil
 }
 
@@ -308,9 +308,9 @@ func channelTargetTitle(t ChannelTarget) string {
 // markError marks a scheduled post as errored.
 func (s *ChannelScheduler) markError(ctx context.Context, p *ScheduledPost, msg string) error {
 	updates := map[string]any{
-		"status":         "error",
-		"error_message":  msg,
-		"last_run_at":    time.Now(),
+		"status":        "error",
+		"error_message": msg,
+		"last_run_at":   time.Now(),
 	}
 	return s.supabase.UpdateScheduledPost(ctx, p.ID, updates)
 }
@@ -318,8 +318,8 @@ func (s *ChannelScheduler) markError(ctx context.Context, p *ScheduledPost, msg 
 // markSkipped marks a scheduled post as skipped (no products).
 func (s *ChannelScheduler) markSkipped(ctx context.Context, p *ScheduledPost, msg string) error {
 	updates := map[string]any{
-		"last_run_at":    time.Now(),
-		"error_message":  "skipped: " + msg,
+		"last_run_at":   time.Now(),
+		"error_message": "skipped: " + msg,
 	}
 	return s.supabase.UpdateScheduledPost(ctx, p.ID, updates)
 }
@@ -344,25 +344,25 @@ func (s *ChannelScheduler) Reload(ctx context.Context) error {
 
 // ScheduledPost represents a scheduled channel post.
 type ScheduledPost struct {
-	ID              int
-	WorkspaceID     string
-	CompanyID       string
-	TemplateID      string
-	Name            string
-	TargetChatIDs   []int64
-	Filters         json.RawMessage
-	Grouping        json.RawMessage
-	Inventory       json.RawMessage
-	CronExpr        string
-	Timezone        string
-	Status          string
-	NextRunAt       time.Time
-	LastRunAt       *time.Time
-	LastBatchID     string
-	ErrorMessage    string
-	CreatedBy       int64
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID            int
+	WorkspaceID   string
+	CompanyID     string
+	TemplateID    string
+	Name          string
+	TargetChatIDs []int64
+	Filters       json.RawMessage
+	Grouping      json.RawMessage
+	Inventory     json.RawMessage
+	CronExpr      string
+	Timezone      string
+	Status        string
+	NextRunAt     time.Time
+	LastRunAt     *time.Time
+	LastBatchID   string
+	ErrorMessage  string
+	CreatedBy     int64
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 // ListActiveScheduledPosts returns all active scheduled posts.

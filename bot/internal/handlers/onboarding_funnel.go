@@ -207,7 +207,9 @@ func (h *AdminHandler) renderProductChoice(c tb.Context, org *services.Company) 
 // renderProductOrgPicker is the Products screen when no organisation has been
 // chosen yet, so the entry point is reachable from the dashboard too.
 func (h *AdminHandler) renderProductOrgPicker(c tb.Context, ctx context.Context) error {
-	page, err := h.supabase.FindCompanies(ctx, services.CompanyQuery{Limit: 50})
+	page, err := h.supabase.FindCompanies(ctx, services.CompanyQuery{
+		WorkspaceID: h.workspaceID(c), Limit: 50,
+	})
 	if err != nil {
 		return Screen{Text: "❌ Could not load organisations.", Markup: errorButtons(dashHome)}.Send(c)
 	}

@@ -310,7 +310,8 @@ func (h *AdminHandler) HandleOrgSearchText(c tb.Context, text string) error {
 // what to do next, rather than leaving the operator at a blank screen.
 func (h *AdminHandler) runOrgSearch(c tb.Context, ctx context.Context, term string) error {
 	page, err := h.supabase.FindCompanies(ctx, services.CompanyQuery{
-		Search: term, Limit: 20,
+		WorkspaceID: h.workspaceID(c),
+		Search:      term, Limit: 20,
 	})
 	if err != nil {
 		return c.Send("❌ The search failed.", errorButtons(dashOrgs), tb.ModeMarkdown)
