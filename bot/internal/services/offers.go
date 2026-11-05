@@ -3,7 +3,10 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -27,6 +30,7 @@ type Offer struct {
 	BulkPrice      float64
 	UnitsPerBox    int
 	BoxesPerCarton int
+	UpdatedAt      time.Time
 }
 
 // Promoter is one importer that currently has something worth advertising.
@@ -63,7 +67,7 @@ func (c *SupabaseClient) ListApprovedOffers(ctx context.Context, workspaceID, co
 		SELECT m.id::text, m.name, co.name, co.id::text, m.product_type,
 		       COALESCE(m.brand,''), COALESCE(m.generic_name,''), COALESCE(m.strength,''),
 		       COALESCE(m.price, 0)::float8, COALESCE(m.bulk_price, 0)::float8,
-		       m.units_per_box, m.boxes_per_carton
+		       m.units_per_box, m.boxes_per_carton, m.updated_at
 		  FROM medicines m
 		  JOIN companies co ON co.id = m.company_id AND co.deleted_at IS NULL
 		 WHERE co.workspace_id = $1
@@ -95,7 +99,7 @@ func (c *SupabaseClient) ListApprovedOffers(ctx context.Context, workspaceID, co
 		var o Offer
 		if err := rows.Scan(&o.MedicineID, &o.Name, &o.CompanyName, &o.CompanyID, &o.ProductType,
 			&o.Brand, &o.GenericName, &o.Strength,
-			&o.Price, &o.BulkPrice, &o.UnitsPerBox, &o.BoxesPerCarton); err != nil {
+			&o.Price, &o.BulkPrice, &o.UnitsPerBox, &o.BoxesPerCarton, &o.UpdatedAt); err != nil {
 			return nil, err
 		}
 		offers = append(offers, o)
@@ -202,4 +206,293 @@ func ValidSenderOrgType(orgType string) bool {
 	default:
 		return false
 	}
+}
+
+// ===================== Channel Post Extensions =====================
+
+// OfferGroup is a group of offers for channel posting.
+type OfferGroup struct {
+	GroupKey string
+	GroupLabel string
+	Offers []Offer
+}
+
+// ChannelInventoryFilter defines inventory-aware filtering for channel posts.
+type ChannelInventoryFilter struct {
+	MinStock          int  // minimum stock to include
+	ShowStockLevel    bool // show stock badges in output
+	HideOutOfStock    bool // exclude products with stock <= 0
+	ShowExpiryAlert   bool // show expiry warnings
+	ExpiryWarningDays int  // days before expiry to show alert
+}
+
+// ChannelGroupingConfig defines how to group products for channel posts.
+type ChannelGroupingConfig struct {
+	ByField     string // "category", "manufacturer", "dosage_form", "rx_required", "product_type"
+	SortBy      string // "price_asc", "price_desc", "name", "updated_at"
+	MaxPerGroup int    // max items per group (0 = no limit)
+	ShowHeaders bool   // show group headers
+	HeaderFmt   string // template for group header
+}
+
+// GroupedOffersResult contains grouped offers for channel posting.
+type GroupedOffersResult struct {
+	Groups []OfferGroup
+	Total  int
+}
+
+// ListApprovedOffersGrouped returns approved products grouped by a field for channel posting.
+func (c *SupabaseClient) ListApprovedOffersGrouped(ctx context.Context, workspaceID, companyID string, limit int, grouping ChannelGroupingConfig, inventory ChannelInventoryFilter) (GroupedOffersResult, error) {
+	if strings.TrimSpace(workspaceID) == "" {
+		return GroupedOffersResult{}, ErrWorkspaceRequired
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+
+	// Validate grouping field
+	validFields := map[string]string{
+		"category":      "m.category",
+		"manufacturer":  "m.manufacturer",
+		"dosage_form":   "m.dosage_form",
+		"rx_required":   "CASE WHEN m.rx_required THEN 'Rx' ELSE 'OTC' END",
+		"product_type":  "m.product_type",
+	}
+	groupCol, ok := validFields[grouping.ByField]
+	if !ok {
+		groupCol = "m.category"
+		grouping.ByField = "category"
+	}
+
+	// Build sort clause
+	sortClause := "m.name"
+	switch grouping.SortBy {
+	case "price_asc":
+		sortClause = "m.price ASC, m.name"
+	case "price_desc":
+		sortClause = "m.price DESC, m.name"
+	case "updated_at":
+		sortClause = "m.updated_at DESC, m.name"
+	}
+
+	// Build WHERE clauses
+	where := []string{
+		"co.workspace_id = $1",
+		"co.org_type = 'import'",
+		"co.promotions_paused = false",
+		"m.promotion_status = $2",
+	}
+	args := []any{workspaceID, PromotionApproved}
+	argIdx := 3
+
+	if companyID != "" {
+		where = append(where, fmt.Sprintf("co.id = $%d", argIdx))
+		args = append(args, companyID)
+		argIdx++
+	}
+
+	// Inventory filters
+	if inventory.MinStock > 0 {
+		where = append(where, fmt.Sprintf("m.stock_qty >= $%d", argIdx))
+		args = append(args, inventory.MinStock)
+		argIdx++
+	}
+	if inventory.HideOutOfStock {
+		where = append(where, "m.stock_qty > 0")
+	}
+	if inventory.ShowExpiryAlert {
+		// We'll add expiry info to the select
+	}
+
+	whereClause := strings.Join(where, " AND ")
+
+	// Build the query with grouping
+	selectCols := `
+		m.id::text, m.name, co.name, co.id::text, m.product_type,
+		COALESCE(m.brand,''), COALESCE(m.generic_name,''), COALESCE(m.strength,''),
+		COALESCE(m.price, 0)::float8, COALESCE(m.bulk_price, 0)::float8,
+		m.units_per_box, m.boxes_per_carton,
+		m.category, m.manufacturer, m.dosage_form, m.rx_required,
+		m.stock_qty, m.expiry_date, m.updated_at
+	`
+
+	query := fmt.Sprintf(`
+		SELECT %s, %s as group_key
+		  FROM medicines m
+		  JOIN companies co ON co.id = m.company_id AND co.deleted_at IS NULL
+		 WHERE %s
+		 ORDER BY %s, %s
+		 LIMIT $%d
+	`, selectCols, groupCol, whereClause, groupCol, sortClause, argIdx)
+
+	args = append(args, limit)
+
+	rows, err := c.pool.Query(ctx, query, args...)
+	if err != nil {
+		return GroupedOffersResult{}, err
+	}
+	defer rows.Close()
+
+	type rawOffer struct {
+		Offer
+		Category      string
+		Manufacturer  string
+		DosageForm    string
+		RxRequired    bool
+		StockQty      int
+		ExpiryDate    *time.Time
+		GroupKey      string
+	}
+
+	groupMap := make(map[string]*OfferGroup)
+	total := 0
+
+	for rows.Next() {
+		var ro rawOffer
+		var expiryDate *time.Time
+		if err := rows.Scan(&ro.MedicineID, &ro.Name, &ro.CompanyName, &ro.CompanyID, &ro.ProductType,
+			&ro.Brand, &ro.GenericName, &ro.Strength,
+			&ro.Price, &ro.BulkPrice, &ro.UnitsPerBox, &ro.BoxesPerCarton,
+			&ro.Category, &ro.Manufacturer, &ro.DosageForm, &ro.RxRequired,
+			&ro.StockQty, &expiryDate, &ro.GroupKey, &ro.UpdatedAt); err != nil {
+			return GroupedOffersResult{}, err
+		}
+		ro.ExpiryDate = expiryDate
+
+		// Apply inventory filters post-query for expiry
+		if inventory.ShowExpiryAlert && ro.ExpiryDate != nil {
+			daysUntil := int(time.Until(*ro.ExpiryDate).Hours() / 24)
+			if daysUntil <= 0 {
+				continue // Skip expired products
+			}
+		}
+
+		gk := strings.TrimSpace(ro.GroupKey)
+		if gk == "" {
+			gk = "Uncategorized"
+		}
+
+		grp, ok := groupMap[gk]
+		if !ok {
+			grp = &OfferGroup{GroupKey: gk}
+			groupMap[gk] = grp
+		}
+
+		// Check max per group
+		if grouping.MaxPerGroup > 0 && len(grp.Offers) >= grouping.MaxPerGroup {
+			continue
+		}
+
+		grp.Offers = append(grp.Offers, ro.Offer)
+		total++
+	}
+
+	// Convert map to sorted slice
+	groups := make([]OfferGroup, 0, len(groupMap))
+	for _, grp := range groupMap {
+		// Sort offers within group
+		sort.Slice(grp.Offers, func(i, j int) bool {
+			switch grouping.SortBy {
+			case "price_asc":
+				return grp.Offers[i].Price < grp.Offers[j].Price
+			case "price_desc":
+				return grp.Offers[i].Price > grp.Offers[j].Price
+			case "updated_at":
+				return grp.Offers[i].UpdatedAt.After(grp.Offers[j].UpdatedAt)
+			default:
+				return grp.Offers[i].Name < grp.Offers[j].Name
+			}
+		})
+		groups = append(groups, *grp)
+	}
+
+	// Sort groups by label
+	sort.Slice(groups, func(i, j int) bool {
+		return groups[i].GroupLabel < groups[j].GroupLabel
+	})
+
+	// Set group labels
+	for i := range groups {
+		if grouping.HeaderFmt != "" {
+			// Simple template replacement
+			groups[i].GroupLabel = strings.ReplaceAll(grouping.HeaderFmt, "{{"+grouping.ByField+"}}", groups[i].GroupKey)
+		} else {
+			groups[i].GroupLabel = groups[i].GroupKey
+		}
+	}
+
+	return GroupedOffersResult{Groups: groups, Total: total}, rows.Err()
+}
+
+// ListApprovedOffersFiltered returns approved products with inventory filtering (no grouping).
+func (c *SupabaseClient) ListApprovedOffersFiltered(ctx context.Context, workspaceID, companyID string, limit int, inventory ChannelInventoryFilter) ([]Offer, error) {
+	if strings.TrimSpace(workspaceID) == "" {
+		return nil, ErrWorkspaceRequired
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+
+	where := []string{
+		"co.workspace_id = $1",
+		"co.org_type = 'import'",
+		"co.promotions_paused = false",
+		"m.promotion_status = $2",
+	}
+	args := []any{workspaceID, PromotionApproved}
+	argIdx := 3
+
+	if companyID != "" {
+		where = append(where, fmt.Sprintf("co.id = $%d", argIdx))
+		args = append(args, companyID)
+		argIdx++
+	}
+
+	if inventory.MinStock > 0 {
+		where = append(where, fmt.Sprintf("m.stock_qty >= $%d", argIdx))
+		args = append(args, inventory.MinStock)
+		argIdx++
+	}
+	if inventory.HideOutOfStock {
+		where = append(where, "m.stock_qty > 0")
+	}
+
+	whereClause := strings.Join(where, " AND ")
+
+	projection := `
+		SELECT m.id::text, m.name, co.name, co.id::text, m.product_type,
+		       COALESCE(m.brand,''), COALESCE(m.generic_name,''), COALESCE(m.strength,''),
+		       COALESCE(m.price, 0)::float8, COALESCE(m.bulk_price, 0)::float8,
+		       m.units_per_box, m.boxes_per_carton, m.updated_at
+		  FROM medicines m
+		  JOIN companies co ON co.id = m.company_id AND co.deleted_at IS NULL
+		 WHERE ` + whereClause + `
+		 ORDER BY m.updated_at DESC
+		 LIMIT $` + fmt.Sprint(argIdx)
+
+	args = append(args, limit)
+
+	rows, err := c.pool.Query(ctx, projection, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var offers []Offer
+	for rows.Next() {
+		var o Offer
+		if err := rows.Scan(&o.MedicineID, &o.Name, &o.CompanyName, &o.CompanyID, &o.ProductType,
+			&o.Brand, &o.GenericName, &o.Strength,
+			&o.Price, &o.BulkPrice, &o.UnitsPerBox, &o.BoxesPerCarton, &o.UpdatedAt); err != nil {
+			return nil, err
+		}
+		offers = append(offers, o)
+	}
+	return offers, rows.Err()
 }

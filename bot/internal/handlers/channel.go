@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -173,11 +174,12 @@ func (h *AdminHandler) startChannelComposer(c tb.Context) error {
 		ids = append(ids, strconv.FormatInt(t.ChatID, 10))
 	}
 	state := map[string]string{
-		"channel_company":   companyID,
-		"channel_targets":   strings.Join(ids, ","),
-		"channel_importer":  "",
-		"channel_medicines": "",
-		"channel_body":      "",
+		"channel_company":    companyID,
+		"channel_targets":    strings.Join(ids, ","),
+		"channel_importer":   "",
+		"channel_medicines":  "",
+		"channel_body":       "",
+		"channel_template":   "",
 	}
 	if err := h.fsm.SetState(ctx, c.Sender().ID, fsm.StateChannelPost, state, 0); err != nil {
 		return c.Send("Could not start the channel post. Please try again.")
@@ -230,6 +232,11 @@ func (h *AdminHandler) renderChannelTargets(c tb.Context) error {
 	inlineRow(markup,
 		tb.Btn{Text: "✅ All", Data: "chn:all"},
 		tb.Btn{Text: "◻ None", Data: "chn:none"},
+	)
+	inlineRow(markup,
+		tb.Btn{Text: "📄 Template", Data: "chn:template"},
+		tb.Btn{Text: "📊 Group", Data: "chn:group"},
+		tb.Btn{Text: "📦 Inventory", Data: "chn:inventory"},
 	)
 	inlineRow(markup,
 		tb.Btn{Text: "➡️ Continue", Data: "chn:next"},
@@ -352,17 +359,13 @@ func (h *AdminHandler) renderChannelImporters(c tb.Context) error {
 func (h *AdminHandler) renderChannelProducts(c tb.Context, importerID string) error {
 	ctx := context.Background()
 
-	offers, err := h.supabase.ListApprovedOffers(ctx, h.workspaceID(c), importerID, 20)
-	if err != nil || len(offers) == 0 {
-		return c.Send("That importer has no approved products right now.")
-	}
-
+	// Check for grouping and inventory filters in state
 	state, err := h.fsm.GetState(ctx, c.Sender().ID)
 	if err != nil || state == nil || state.State != fsm.StateChannelPost {
 		return c.Send("The channel composer expired. Start again with /channel.")
 	}
-	// Switching importer starts a fresh selection; keeping the old ids would
-	// silently mix two catalogues into one post.
+
+	// Switching importer starts a fresh selection
 	if state.Data["channel_importer"] != importerID {
 		state.Data["channel_importer"] = importerID
 		state.Data["channel_medicines"] = ""
@@ -372,6 +375,31 @@ func (h *AdminHandler) renderChannelProducts(c tb.Context, importerID string) er
 	}
 	if err := h.fsm.SetState(ctx, c.Sender().ID, fsm.StateChannelPost, state.Data, 0); err != nil {
 		return c.Send("Could not save your selection. Please try again.")
+	}
+
+	// Get grouping and inventory config from state
+	grouping := h.getGroupingFromState(state.Data)
+	inventory := h.getInventoryFromState(state.Data)
+
+	// Fetch offers with grouping if configured
+	var offers []services.Offer
+	if grouping != nil && grouping.ByField != "" {
+		result, err := h.supabase.ListApprovedOffersGrouped(ctx, h.workspaceID(c), importerID, 50, *grouping, *inventory)
+		if err != nil {
+			return c.Send("Could not load products: " + err.Error())
+		}
+		// Flatten grouped offers for selection UI
+		for _, grp := range result.Groups {
+			offers = append(offers, grp.Offers...)
+		}
+	} else {
+		offers, err = h.supabase.ListApprovedOffersFiltered(ctx, h.workspaceID(c), importerID, 50, *inventory)
+		if err != nil {
+			return c.Send("Could not load products: " + err.Error())
+		}
+	}
+	if len(offers) == 0 {
+		return c.Send("That importer has no approved products matching your filters.")
 	}
 
 	selected := channelSelected(state.Data["channel_medicines"])
@@ -392,8 +420,21 @@ func (h *AdminHandler) renderChannelProducts(c tb.Context, importerID string) er
 	)
 	inlineRow(markup, tb.Btn{Text: "✖ Cancel", Data: "chn:cancel"})
 
-	return c.Send(fmt.Sprintf("📦 *%s*\n\nTap products to include them (%d selected).",
-		escapeMD(offers[0].CompanyName), len(selected)), markup, tb.ModeMarkdown)
+	// Show grouping/inventory status
+	statusParts := []string{}
+	if grouping != nil && grouping.ByField != "" {
+		statusParts = append(statusParts, fmt.Sprintf("📊 Grouped by %s", grouping.ByField))
+	}
+	if inventory != nil && (inventory.HideOutOfStock || inventory.ShowExpiryAlert) {
+		statusParts = append(statusParts, "📦 Inventory filter active")
+	}
+	statusMsg := ""
+	if len(statusParts) > 0 {
+		statusMsg = "\n\n" + strings.Join(statusParts, " · ")
+	}
+
+	return c.Send(fmt.Sprintf("📦 *%s*%s\n\nTap products to include them (%d selected).",
+		escapeMD(offers[0].CompanyName), statusMsg, len(selected)), markup, tb.ModeMarkdown)
 }
 
 func (h *AdminHandler) toggleChannelProduct(c tb.Context, medicineID string) error {
@@ -485,8 +526,24 @@ func (h *AdminHandler) selectedChannelTargets(ctx context.Context, workspaceID s
 	return out, nil
 }
 
-func (h *AdminHandler) buildChannelCard(ctx context.Context, workspaceID, importerID string, offers []services.Offer) (services.ChannelCard, error) {
-	body := renderChannelBody(offers)
+func (h *AdminHandler) buildChannelCard(ctx context.Context, workspaceID, importerID string, offers []services.Offer, templateID string, grouping *services.ChannelGroupingConfig, inventory *services.ChannelInventoryFilter) (services.ChannelCard, error) {
+	// Get template if specified
+	var tmpl *services.ChannelTemplate
+	if templateID != "" {
+		t, err := h.supabase.GetChannelTemplate(ctx, workspaceID, templateID)
+		if err == nil && t != nil {
+			tmpl = t
+		}
+	}
+
+	// Render body using template or default
+	var body string
+	if tmpl != nil {
+		body = h.renderChannelBodyWithTemplate(offers, tmpl.Config, grouping, inventory)
+	} else {
+		body = renderChannelBody(offers)
+	}
+
 	profile, err := h.supabase.LoadCompanyProfile(ctx, workspaceID, importerID)
 	if err != nil {
 		profile = nil
@@ -494,6 +551,12 @@ func (h *AdminHandler) buildChannelCard(ctx context.Context, workspaceID, import
 	if contact := renderChannelContact(profile); contact != "" {
 		body += "\n\n" + contact
 	}
+
+	// Add template disclaimer if present
+	if tmpl != nil && strings.TrimSpace(tmpl.Config.Disclaimer) != "" {
+		body += "\n\n" + tmpl.Config.Disclaimer
+	}
+
 	card := services.ChannelCard{Text: body, Caption: body}
 
 	ids := make([]string, 0, len(offers))
@@ -505,16 +568,28 @@ func (h *AdminHandler) buildChannelCard(ctx context.Context, workspaceID, import
 			card.PhotoURL = h.r2.PublicURL(key)
 		}
 	}
-	if profile != nil && strings.TrimSpace(profile.Website) != "" {
+
+	// Add CTA button from template or default
+	if tmpl != nil && tmpl.Config.CTAButton != nil && strings.TrimSpace(tmpl.Config.CTAButton.Text) != "" {
+		btn := tmpl.Config.CTAButton
+		url := btn.URL
+		if url == "" && profile != nil && strings.TrimSpace(profile.Website) != "" {
+			url = strings.TrimSpace(profile.Website)
+		}
+		if url != "" {
+			if !strings.Contains(url, "://") {
+				url = "https://" + url
+			}
+			card.Buttons = []services.ChannelURLButton{{Text: btn.Text, URL: url}}
+		}
+	} else if profile != nil && strings.TrimSpace(profile.Website) != "" {
 		link := strings.TrimSpace(profile.Website)
 		if !strings.Contains(link, "://") {
 			link = "https://" + link
 		}
-		card.Buttons = []services.ChannelURLButton{{
-			Text: "🌐 Visit supplier",
-			URL:  link,
-		}}
+		card.Buttons = []services.ChannelURLButton{{Text: "🌐 Visit supplier", URL: link}}
 	}
+
 	return card, nil
 }
 
@@ -539,7 +614,13 @@ func (h *AdminHandler) previewChannelPost(c tb.Context) error {
 	if err != nil || len(targets) == 0 {
 		return c.Send("Pick at least one destination first.")
 	}
-	card, err := h.buildChannelCard(ctx, h.workspaceID(c), importerID, chosen)
+
+	// Get template, grouping, inventory from state
+	templateID := state.Data["channel_template"]
+	grouping := h.getGroupingFromState(state.Data)
+	inventory := h.getInventoryFromState(state.Data)
+
+	card, err := h.buildChannelCard(ctx, h.workspaceID(c), importerID, chosen, templateID, grouping, inventory)
 	if err != nil {
 		return c.Send("Could not build the preview: " + err.Error())
 	}
@@ -587,7 +668,13 @@ func (h *AdminHandler) postChannelPost(c tb.Context) error {
 	if err != nil || len(targets) == 0 {
 		return c.Send("Pick at least one destination first.")
 	}
-	card, err := h.buildChannelCard(ctx, h.workspaceID(c), importerID, chosen)
+
+	// Get template, grouping, inventory from state
+	templateID := state.Data["channel_template"]
+	grouping := h.getGroupingFromState(state.Data)
+	inventory := h.getInventoryFromState(state.Data)
+
+	card, err := h.buildChannelCard(ctx, h.workspaceID(c), importerID, chosen, templateID, grouping, inventory)
 	if err != nil {
 		return c.Send("Could not build the post: " + err.Error())
 	}
@@ -760,6 +847,11 @@ func (h *AdminHandler) handleChannelCallback(c tb.Context, data string) error {
 			return err
 		}
 		return h.startChannelComposer(c)
+	case data == "chn:template":
+		if err := c.Respond(&tb.CallbackResponse{}); err != nil {
+			return err
+		}
+		return h.renderTemplateSelection(c)
 	case data == "chn:tgts":
 		if err := c.Respond(&tb.CallbackResponse{}); err != nil {
 			return err
@@ -788,6 +880,16 @@ func (h *AdminHandler) handleChannelCallback(c tb.Context, data string) error {
 			return err
 		}
 		return h.renderChannelImporters(c)
+	case data == "chn:group":
+		if err := c.Respond(&tb.CallbackResponse{}); err != nil {
+			return err
+		}
+		return h.renderGroupingSelection(c)
+	case data == "chn:inventory":
+		if err := c.Respond(&tb.CallbackResponse{}); err != nil {
+			return err
+		}
+		return h.renderInventorySelection(c)
 	case data == "chn:hist":
 		if err := c.Respond(&tb.CallbackResponse{}); err != nil {
 			return err
@@ -835,6 +937,12 @@ func (h *AdminHandler) handleChannelCallback(c tb.Context, data string) error {
 		return h.renderChannelProducts(c, strings.TrimPrefix(data, "chn:i:"))
 	case strings.HasPrefix(data, "chn:t:"):
 		return h.toggleChannelProduct(c, strings.TrimPrefix(data, "chn:t:"))
+	case strings.HasPrefix(data, "chn:tmpl:"):
+		return h.selectTemplate(c, strings.TrimPrefix(data, "chn:tmpl:"))
+	case strings.HasPrefix(data, "chn:grp:"):
+		return h.selectGrouping(c, strings.TrimPrefix(data, "chn:grp:"))
+	case strings.HasPrefix(data, "chn:inv:"):
+		return h.selectInventory(c, strings.TrimPrefix(data, "chn:inv:"))
 	default:
 		return c.Respond(&tb.CallbackResponse{Text: "Unknown action"})
 	}
@@ -871,6 +979,143 @@ func renderChannelBody(offers []services.Offer) string {
 	return b.String()
 }
 
+// renderChannelBodyWithTemplate renders the channel body using a template config.
+func (h *AdminHandler) renderChannelBodyWithTemplate(offers []services.Offer, config services.ChannelTemplateConfig, grouping *services.ChannelGroupingConfig, inventory *services.ChannelInventoryFilter) string {
+	var b strings.Builder
+
+	// Header
+	if strings.TrimSpace(config.Header) != "" {
+		// Use first offer's company for header vars
+		company := ""
+		if len(offers) > 0 {
+			company = offers[0].CompanyName
+		}
+		header := strings.ReplaceAll(config.Header, "{{CompanyName}}", escapeMD(company))
+		header = strings.ReplaceAll(header, "{{Category}}", "Products")
+		b.WriteString(header + "\n\n")
+	}
+
+	// Handle grouping
+	if grouping != nil && grouping.ByField != "" {
+		// Group offers by the specified field
+		groups := h.groupOffers(offers, grouping.ByField, grouping.SortBy, grouping.MaxPerGroup)
+		for _, grp := range groups {
+			if grouping.ShowHeaders && strings.TrimSpace(grouping.HeaderFmt) != "" {
+				groupLabel := strings.ReplaceAll(grouping.HeaderFmt, "{{"+grouping.ByField+"}}", grp.GroupKey)
+				b.WriteString(fmt.Sprintf("\n📂 *%s*\n", escapeMD(groupLabel)))
+			}
+			for _, o := range grp.Offers {
+				b.WriteString(h.renderOfferLine(o, config, inventory))
+			}
+		}
+	} else {
+		for _, o := range offers {
+			b.WriteString(h.renderOfferLine(o, config, inventory))
+		}
+	}
+
+	// Footer
+	if strings.TrimSpace(config.Footer) != "" && len(offers) > 0 {
+		o := offers[0]
+		footer := config.Footer
+		footer = strings.ReplaceAll(footer, "{{UnitsPerBox}}", fmt.Sprintf("%d", o.UnitsPerBox))
+		footer = strings.ReplaceAll(footer, "{{BoxesPerCarton}}", fmt.Sprintf("%d", o.BoxesPerCarton))
+		footer = strings.ReplaceAll(footer, "{{CompanyPhone}}", "")
+		b.WriteString("\n" + footer + "\n")
+	}
+
+	b.WriteString("\nOrder through your supplier.")
+	return b.String()
+}
+
+// renderOfferLine renders a single offer line using the template's item format.
+func (h *AdminHandler) renderOfferLine(o services.Offer, config services.ChannelTemplateConfig, inventory *services.ChannelInventoryFilter) string {
+	item := config.Item
+
+	// Basic replacements
+	item = strings.ReplaceAll(item, "{{Name}}", escapeMD(o.Name))
+	item = strings.ReplaceAll(item, "{{GenericName}}", escapeMD(o.GenericName))
+	item = strings.ReplaceAll(item, "{{Strength}}", escapeMD(o.Strength))
+	item = strings.ReplaceAll(item, "{{DosageForm}}", escapeMD("")) // Not in Offer, would need to fetch
+	item = strings.ReplaceAll(item, "{{Brand}}", escapeMD(o.Brand))
+	item = strings.ReplaceAll(item, "{{Price}}", fmt.Sprintf("%.2f", o.Price))
+	item = strings.ReplaceAll(item, "{{BulkPrice}}", fmt.Sprintf("%.2f", o.BulkPrice))
+	item = strings.ReplaceAll(item, "{{UnitsPerBox}}", fmt.Sprintf("%d", o.UnitsPerBox))
+	item = strings.ReplaceAll(item, "{{BoxesPerCarton}}", fmt.Sprintf("%d", o.BoxesPerCarton))
+
+	// Conditional fields
+	if config.ShowRxBadge {
+		item = strings.ReplaceAll(item, "{{#if RxBadge}} 🔴 Rx{{/if}}", " 🔴 Rx")
+	} else {
+		item = strings.ReplaceAll(item, "{{#if RxBadge}} 🔴 Rx{{/if}}", "")
+	}
+
+	if config.ShowBulkPrice && o.BulkPrice > 0 {
+		item = strings.ReplaceAll(item, "{{#if BulkPrice}} (Bulk {{BulkPrice}} ETB){{/if}}", fmt.Sprintf(" (Bulk %.2f ETB)", o.BulkPrice))
+	} else {
+		item = strings.ReplaceAll(item, "{{#if BulkPrice}} (Bulk {{BulkPrice}} ETB){{/if}}", "")
+	}
+
+	// Inventory badges (would need stock data from Offer extension)
+	// For now, skip as Offer doesn't have stock info
+
+	return "• " + item + "\n"
+}
+
+// groupOffers groups offers by a field.
+func (h *AdminHandler) groupOffers(offers []services.Offer, byField, sortBy string, maxPerGroup int) []services.OfferGroup {
+	groups := make(map[string]*services.OfferGroup)
+
+	for _, o := range offers {
+		key := ""
+		switch byField {
+		case "category":
+			key = o.ProductType
+		case "manufacturer":
+			key = "" // Not in Offer
+		case "dosage_form":
+			key = "" // Not in Offer
+		case "rx_required":
+			key = "" // Not in Offer
+		case "product_type":
+			key = o.ProductType
+		default:
+			key = o.ProductType
+		}
+		if key == "" {
+			key = "Uncategorized"
+		}
+
+		grp, ok := groups[key]
+		if !ok {
+			grp = &services.OfferGroup{GroupKey: key, GroupLabel: key}
+			groups[key] = grp
+		}
+
+		if maxPerGroup > 0 && len(grp.Offers) >= maxPerGroup {
+			continue
+		}
+		grp.Offers = append(grp.Offers, o)
+	}
+
+	// Convert to slice
+	result := make([]services.OfferGroup, 0, len(groups))
+	for _, grp := range groups {
+		// Sort within group
+		sort.Slice(grp.Offers, func(i, j int) bool {
+			return grp.Offers[i].Name < grp.Offers[j].Name
+		})
+		result = append(result, *grp)
+	}
+
+	// Sort groups by label
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].GroupLabel < result[j].GroupLabel
+	})
+
+	return result
+}
+
 func renderChannelContact(profile *services.CompanyProfile) string {
 	if profile == nil {
 		return ""
@@ -893,6 +1138,349 @@ func titleOr(title string) string {
 		return "the channel"
 	}
 	return title
+}
+
+// getGroupingFromState extracts grouping config from FSM state data.
+func (h *AdminHandler) getGroupingFromState(data map[string]string) *services.ChannelGroupingConfig {
+	if data == nil {
+		return nil
+	}
+	byField := strings.TrimSpace(data["channel_group_by"])
+	if byField == "" {
+		return nil
+	}
+	sortBy := strings.TrimSpace(data["channel_group_sort"])
+	if sortBy == "" {
+		sortBy = "name"
+	}
+	maxPerGroup := 0
+	if s := strings.TrimSpace(data["channel_group_max"]); s != "" {
+		fmt.Sscanf(s, "%d", &maxPerGroup)
+	}
+	showHeaders := true
+	if s := strings.TrimSpace(data["channel_group_headers"]); s == "false" {
+		showHeaders = false
+	}
+	headerFmt := strings.TrimSpace(data["channel_group_header_fmt"])
+	if headerFmt == "" {
+		headerFmt = "📂 {{" + byField + "}}"
+	}
+	return &services.ChannelGroupingConfig{
+		ByField:     byField,
+		SortBy:      sortBy,
+		MaxPerGroup: maxPerGroup,
+		ShowHeaders: showHeaders,
+		HeaderFmt:   headerFmt,
+	}
+}
+
+// getInventoryFromState extracts inventory filter from FSM state data.
+func (h *AdminHandler) getInventoryFromState(data map[string]string) *services.ChannelInventoryFilter {
+	if data == nil {
+		return &services.ChannelInventoryFilter{}
+	}
+	inv := &services.ChannelInventoryFilter{}
+	if s := strings.TrimSpace(data["channel_inv_min_stock"]); s != "" {
+		fmt.Sscanf(s, "%d", &inv.MinStock)
+	}
+	if s := strings.TrimSpace(data["channel_inv_show_stock"]); s == "true" {
+		inv.ShowStockLevel = true
+	}
+	if s := strings.TrimSpace(data["channel_inv_hide_oos"]); s == "true" {
+		inv.HideOutOfStock = true
+	}
+	if s := strings.TrimSpace(data["channel_inv_expiry_alert"]); s == "true" {
+		inv.ShowExpiryAlert = true
+	}
+	if s := strings.TrimSpace(data["channel_inv_expiry_days"]); s != "" {
+		fmt.Sscanf(s, "%d", &inv.ExpiryWarningDays)
+	}
+	return inv
+}
+
+// saveGroupingToState saves grouping config to FSM state data.
+func (h *AdminHandler) saveGroupingToState(data map[string]string, g *services.ChannelGroupingConfig) {
+	if g == nil || g.ByField == "" {
+		data["channel_group_by"] = ""
+		data["channel_group_sort"] = ""
+		data["channel_group_max"] = ""
+		data["channel_group_headers"] = ""
+		data["channel_group_header_fmt"] = ""
+		return
+	}
+	data["channel_group_by"] = g.ByField
+	data["channel_group_sort"] = g.SortBy
+	data["channel_group_max"] = fmt.Sprintf("%d", g.MaxPerGroup)
+	data["channel_group_headers"] = fmt.Sprintf("%v", g.ShowHeaders)
+	data["channel_group_header_fmt"] = g.HeaderFmt
+}
+
+// saveInventoryToState saves inventory filter to FSM state data.
+func (h *AdminHandler) saveInventoryToState(data map[string]string, inv *services.ChannelInventoryFilter) {
+	if inv == nil {
+		data["channel_inv_min_stock"] = ""
+		data["channel_inv_show_stock"] = ""
+		data["channel_inv_hide_oos"] = ""
+		data["channel_inv_expiry_alert"] = ""
+		data["channel_inv_expiry_days"] = ""
+		return
+	}
+	data["channel_inv_min_stock"] = fmt.Sprintf("%d", inv.MinStock)
+	data["channel_inv_show_stock"] = fmt.Sprintf("%v", inv.ShowStockLevel)
+	data["channel_inv_hide_oos"] = fmt.Sprintf("%v", inv.HideOutOfStock)
+	data["channel_inv_expiry_alert"] = fmt.Sprintf("%v", inv.ShowExpiryAlert)
+	data["channel_inv_expiry_days"] = fmt.Sprintf("%d", inv.ExpiryWarningDays)
+}
+
+// ===================== New Handler Methods =====================
+
+// renderTemplateSelection shows available channel templates.
+func (h *AdminHandler) renderTemplateSelection(c tb.Context) error {
+	ctx := context.Background()
+	ws := h.workspaceID(c)
+	if ws == "" {
+		return c.Send("⛔️ No workspace resolved.")
+	}
+
+	templates, err := h.supabase.ListChannelTemplates(ctx, ws)
+	if err != nil {
+		return c.Send("Could not load templates: " + err.Error())
+	}
+
+	state, err := h.fsm.GetState(ctx, c.Sender().ID)
+	if err != nil || state == nil || state.State != fsm.StateChannelPost {
+		return c.Send("The channel composer expired. Start again with /channel.")
+	}
+	current := state.Data["channel_template"]
+
+	markup := &tb.ReplyMarkup{}
+	for _, t := range templates {
+		mark := "◻"
+		if t.ID == current {
+			mark = "✅"
+		}
+		label := truncateLabel(fmt.Sprintf("%s %s", mark, t.Name))
+		if t.IsDefault {
+			label += " ⭐"
+		}
+		inlineRow(markup, tb.Btn{
+			Text: label,
+			Data: "chn:tmpl:" + t.ID,
+		})
+	}
+	inlineRow(markup,
+		tb.Btn{Text: "◻ None", Data: "chn:tmpl:"},
+		tb.Btn{Text: "➕ Create", Data: "chn:tmpl:new"},
+	)
+	inlineRow(markup,
+		tb.Btn{Text: "↩ Back", Data: "chn:tgts"},
+		tb.Btn{Text: "✖ Cancel", Data: "chn:cancel"},
+	)
+	return c.Send("📄 *Select a template*\n\nThis controls the post layout, fields shown, and disclaimer.", markup, tb.ModeMarkdown)
+}
+
+// selectTemplate handles template selection callback.
+func (h *AdminHandler) selectTemplate(c tb.Context, templateID string) error {
+	ctx := context.Background()
+	state, err := h.fsm.GetState(ctx, c.Sender().ID)
+	if err != nil || state == nil || state.State != fsm.StateChannelPost {
+		return c.Respond(&tb.CallbackResponse{Text: "Session expired", ShowAlert: true})
+	}
+	if templateID == "" {
+		state.Data["channel_template"] = ""
+	} else {
+		// Verify template exists
+		ws := h.workspaceID(c)
+		if ws == "" {
+			return c.Respond(&tb.CallbackResponse{Text: "No workspace", ShowAlert: true})
+		}
+		t, err := h.supabase.GetChannelTemplate(ctx, ws, templateID)
+		if err != nil || t == nil {
+			return c.Respond(&tb.CallbackResponse{Text: "Template not found", ShowAlert: true})
+		}
+		state.Data["channel_template"] = templateID
+	}
+	if err := h.fsm.SetState(ctx, c.Sender().ID, fsm.StateChannelPost, state.Data, 0); err != nil {
+		return c.Respond(&tb.CallbackResponse{Text: "Failed to save", ShowAlert: true})
+	}
+	return c.Respond(&tb.CallbackResponse{})
+}
+
+// renderGroupingSelection shows grouping options.
+func (h *AdminHandler) renderGroupingSelection(c tb.Context) error {
+	ctx := context.Background()
+	state, err := h.fsm.GetState(ctx, c.Sender().ID)
+	if err != nil || state == nil || state.State != fsm.StateChannelPost {
+		return c.Send("The channel composer expired. Start again with /channel.")
+	}
+	current := h.getGroupingFromState(state.Data)
+
+	options := []struct {
+		Field string
+		Label string
+	}{
+		{"", "◻ No grouping"},
+		{"category", "📂 Category"},
+		{"manufacturer", "🏭 Manufacturer"},
+		{"dosage_form", "💊 Dosage Form"},
+		{"rx_required", "🔴 Rx / OTC"},
+		{"product_type", "🏷 Product Type"},
+	}
+
+	markup := &tb.ReplyMarkup{}
+	for _, opt := range options {
+		mark := "◻"
+		if current != nil && current.ByField == opt.Field {
+			mark = "✅"
+		}
+		label := fmt.Sprintf("%s %s", mark, opt.Label)
+		data := "chn:grp:"
+		if opt.Field != "" {
+			data += opt.Field
+		}
+		inlineRow(markup, tb.Btn{Text: truncateLabel(label), Data: data})
+	}
+	inlineRow(markup,
+		tb.Btn{Text: "↩ Back", Data: "chn:tgts"},
+		tb.Btn{Text: "✖ Cancel", Data: "chn:cancel"},
+	)
+	return c.Send("📊 *Group products by*\n\nProducts will be grouped and sections shown with headers.", markup, tb.ModeMarkdown)
+}
+
+// selectGrouping handles grouping selection callback.
+func (h *AdminHandler) selectGrouping(c tb.Context, field string) error {
+	ctx := context.Background()
+	state, err := h.fsm.GetState(ctx, c.Sender().ID)
+	if err != nil || state == nil || state.State != fsm.StateChannelPost {
+		return c.Respond(&tb.CallbackResponse{Text: "Session expired", ShowAlert: true})
+	}
+	var g *services.ChannelGroupingConfig
+	if field != "" {
+		g = &services.ChannelGroupingConfig{
+			ByField:     field,
+			SortBy:      "name",
+			MaxPerGroup: 10,
+			ShowHeaders: true,
+			HeaderFmt:   "📂 {{" + field + "}}",
+		}
+	}
+	h.saveGroupingToState(state.Data, g)
+	if err := h.fsm.SetState(ctx, c.Sender().ID, fsm.StateChannelPost, state.Data, 0); err != nil {
+		return c.Respond(&tb.CallbackResponse{Text: "Failed to save", ShowAlert: true})
+	}
+	return c.Respond(&tb.CallbackResponse{})
+}
+
+// renderInventorySelection shows inventory filter options.
+func (h *AdminHandler) renderInventorySelection(c tb.Context) error {
+	ctx := context.Background()
+	state, err := h.fsm.GetState(ctx, c.Sender().ID)
+	if err != nil || state == nil || state.State != fsm.StateChannelPost {
+		return c.Send("The channel composer expired. Start again with /channel.")
+	}
+	current := h.getInventoryFromState(state.Data)
+
+	markup := &tb.ReplyMarkup{}
+
+	// Min stock
+	minStock := 0
+	if current != nil {
+		minStock = current.MinStock
+	}
+	inlineRow(markup, tb.Btn{
+		Text: fmt.Sprintf("📦 Min stock: %d", minStock),
+		Data: "chn:inv:min_stock",
+	})
+
+	// Toggle options
+	toggles := []struct {
+		Key   string
+		Label string
+		On    bool
+	}{
+		{"show_stock", "📊 Show stock level", false},
+		{"hide_oos", "❌ Hide out of stock", false},
+		{"expiry_alert", "⚠️ Expiry alert", false},
+	}
+	if current != nil {
+		toggles[0].On = current.ShowStockLevel
+		toggles[1].On = current.HideOutOfStock
+		toggles[2].On = current.ShowExpiryAlert
+	}
+
+	for _, t := range toggles {
+		mark := "◻"
+		if t.On {
+			mark = "✅"
+		}
+		inlineRow(markup, tb.Btn{
+			Text: fmt.Sprintf("%s %s", mark, t.Label),
+			Data: "chn:inv:" + t.Key,
+		})
+	}
+
+	// Expiry days
+	expiryDays := 60
+	if current != nil && current.ExpiryWarningDays > 0 {
+		expiryDays = current.ExpiryWarningDays
+	}
+	inlineRow(markup, tb.Btn{
+		Text: fmt.Sprintf("📅 Expiry warning: %d days", expiryDays),
+		Data: "chn:inv:expiry_days",
+	})
+
+	inlineRow(markup,
+		tb.Btn{Text: "↩ Back", Data: "chn:tgts"},
+		tb.Btn{Text: "✖ Cancel", Data: "chn:cancel"},
+	)
+	return c.Send("📦 *Inventory filters*\n\nOnly products matching these filters will be shown for selection.", markup, tb.ModeMarkdown)
+}
+
+// selectInventory handles inventory filter toggle callbacks.
+func (h *AdminHandler) selectInventory(c tb.Context, key string) error {
+	ctx := context.Background()
+	state, err := h.fsm.GetState(ctx, c.Sender().ID)
+	if err != nil || state == nil || state.State != fsm.StateChannelPost {
+		return c.Respond(&tb.CallbackResponse{Text: "Session expired", ShowAlert: true})
+	}
+	current := h.getInventoryFromState(state.Data)
+
+	switch key {
+	case "min_stock":
+		// Cycle: 0 -> 1 -> 5 -> 10 -> 0
+		next := []int{0, 1, 5, 10}
+		idx := 0
+		for i, v := range next {
+			if v == current.MinStock {
+				idx = (i + 1) % len(next)
+				break
+			}
+		}
+		current.MinStock = next[idx]
+	case "show_stock":
+		current.ShowStockLevel = !current.ShowStockLevel
+	case "hide_oos":
+		current.HideOutOfStock = !current.HideOutOfStock
+	case "expiry_alert":
+		current.ShowExpiryAlert = !current.ShowExpiryAlert
+	case "expiry_days":
+		// Cycle: 30 -> 60 -> 90 -> 120 -> 30
+		next := []int{30, 60, 90, 120}
+		idx := 0
+		for i, v := range next {
+			if v == current.ExpiryWarningDays {
+				idx = (i + 1) % len(next)
+				break
+			}
+		}
+		current.ExpiryWarningDays = next[idx]
+	}
+
+	h.saveInventoryToState(state.Data, current)
+	if err := h.fsm.SetState(ctx, c.Sender().ID, fsm.StateChannelPost, state.Data, 0); err != nil {
+		return c.Respond(&tb.CallbackResponse{Text: "Failed to save", ShowAlert: true})
+	}
+	return c.Respond(&tb.CallbackResponse{})
 }
 
 // handleMyChatMember registers a chat when an admin adds the bot, and pauses it
