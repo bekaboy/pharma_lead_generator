@@ -12,17 +12,17 @@ import (
 
 // ChannelTemplateConfig defines the structure of a channel post template.
 type ChannelTemplateConfig struct {
-	Layout          string                 `json:"layout"`           // "card" | "list"
-	Header          string                 `json:"header"`           // Template with {{CompanyName}}, {{Category}}
-	Item            string                 `json:"item"`             // Template with {{Name}}, {{Strength}}, {{Price}}, {{BulkPrice}}, {{UnitsPerBox}}, {{BoxesPerCarton}}, {{RxBadge}}
-	Footer          string                 `json:"footer"`           // Template with {{UnitsPerBox}}, {{BoxesPerCarton}}
-	ShowImage       bool                   `json:"show_image"`
-	ShowBulkPrice   bool                   `json:"show_bulk_price"`
-	ShowRxBadge     bool                   `json:"show_rx_badge"`
-	CTAButton       *ChannelTemplateCTA    `json:"cta_button,omitempty"`
-	Disclaimer      string                 `json:"disclaimer"`
-	Grouping        *ChannelTemplateGrouping `json:"grouping,omitempty"`
-	Inventory       *ChannelTemplateInventory `json:"inventory,omitempty"`
+	Layout        string                    `json:"layout"` // "card" | "list"
+	Header        string                    `json:"header"` // Template with {{CompanyName}}, {{Category}}
+	Item          string                    `json:"item"`   // Template with {{Name}}, {{Strength}}, {{Price}}, {{BulkPrice}}, {{UnitsPerBox}}, {{BoxesPerCarton}}, {{RxBadge}}
+	Footer        string                    `json:"footer"` // Template with {{UnitsPerBox}}, {{BoxesPerCarton}}
+	ShowImage     bool                      `json:"show_image"`
+	ShowBulkPrice bool                      `json:"show_bulk_price"`
+	ShowRxBadge   bool                      `json:"show_rx_badge"`
+	CTAButton     *ChannelTemplateCTA       `json:"cta_button,omitempty"`
+	Disclaimer    string                    `json:"disclaimer"`
+	Grouping      *ChannelTemplateGrouping  `json:"grouping,omitempty"`
+	Inventory     *ChannelTemplateInventory `json:"inventory,omitempty"`
 }
 
 // ChannelTemplateCTA defines a call-to-action button.
@@ -34,8 +34,8 @@ type ChannelTemplateCTA struct {
 
 // ChannelTemplateGrouping defines how products are grouped in the post.
 type ChannelTemplateGrouping struct {
-	ByField     string `json:"by_field"`      // "category", "manufacturer", "dosage_form", "rx_required", "product_type"
-	SortBy      string `json:"sort_by"`       // "price_asc", "price_desc", "name", "updated_at"
+	ByField     string `json:"by_field"` // "category", "manufacturer", "dosage_form", "rx_required", "product_type"
+	SortBy      string `json:"sort_by"`  // "price_asc", "price_desc", "name", "updated_at"
 	MaxPerGroup int    `json:"max_per_group"`
 	ShowHeaders bool   `json:"show_headers"`
 	HeaderFmt   string `json:"header_format"` // "{{Category}}"
@@ -76,40 +76,40 @@ func (c *SupabaseClient) EnsureDefaultTemplates(ctx context.Context, workspaceID
 			Description: "Name + price only, fast scanning",
 			IsDefault:   true,
 			Config: ChannelTemplateConfig{
-				Layout: "list",
-				Header: "🏷 {{CompanyName}}",
-				Item:   "• {{Name}} — {{Price}} ETB",
-				Footer: "",
-				ShowImage: false,
+				Layout:        "list",
+				Header:        "🏷 {{CompanyName}}",
+				Item:          "• {{Name}} — {{Price}} ETB",
+				Footer:        "",
+				ShowImage:     false,
 				ShowBulkPrice: false,
-				ShowRxBadge: false,
+				ShowRxBadge:   false,
 			},
 		},
 		{
 			Name:        "Clinical",
 			Description: "Generic + Strength + DosageForm + Rx badge",
 			Config: ChannelTemplateConfig{
-				Layout: "card",
-				Header: "💊 {{CompanyName}} — {{Category}}",
-				Item:   "• *{{Name}}* ({{GenericName}} {{Strength}}, {{DosageForm}}){{#if RxBadge}} 🔴 Rx{{/if}} — {{Price}} ETB",
-				Footer: "📦 {{UnitsPerBox}}/box · {{BoxesPerCarton}}/carton",
-				ShowImage: true,
+				Layout:        "card",
+				Header:        "💊 {{CompanyName}} — {{Category}}",
+				Item:          "• *{{Name}}* ({{GenericName}} {{Strength}}, {{DosageForm}}){{#if RxBadge}} 🔴 Rx{{/if}} — {{Price}} ETB",
+				Footer:        "📦 {{UnitsPerBox}}/box · {{BoxesPerCarton}}/carton",
+				ShowImage:     true,
 				ShowBulkPrice: true,
-				ShowRxBadge: true,
-				Disclaimer: "Rx items require valid prescription. Consult your healthcare provider.",
+				ShowRxBadge:   true,
+				Disclaimer:    "Rx items require valid prescription. Consult your healthcare provider.",
 			},
 		},
 		{
 			Name:        "Promotional",
 			Description: "Image + BulkPrice + Limited stock badge",
 			Config: ChannelTemplateConfig{
-				Layout: "card",
-				Header: "🔥 Special Offers — {{CompanyName}}",
-				Item:   "• *{{Name}}* — {{Price}} ETB{{#if BulkPrice}} (Bulk {{BulkPrice}} ETB){{/if}}{{#if LowStock}} ⚠️ Low Stock{{/if}}",
-				Footer: "📦 {{UnitsPerBox}}/box · Order: {{CompanyPhone}}",
-				ShowImage: true,
+				Layout:        "card",
+				Header:        "🔥 Special Offers — {{CompanyName}}",
+				Item:          "• *{{Name}}* — {{Price}} ETB{{#if BulkPrice}} (Bulk {{BulkPrice}} ETB){{/if}}{{#if LowStock}} ⚠️ Low Stock{{/if}}",
+				Footer:        "📦 {{UnitsPerBox}}/box · Order: {{CompanyPhone}}",
+				ShowImage:     true,
 				ShowBulkPrice: true,
-				ShowRxBadge: false,
+				ShowRxBadge:   false,
 				CTAButton: &ChannelTemplateCTA{
 					Text: "🛒 Order Now",
 					Type: "website",
@@ -120,15 +120,15 @@ func (c *SupabaseClient) EnsureDefaultTemplates(ctx context.Context, workspaceID
 			Name:        "Clearance",
 			Description: "Expiry date + discount + Clearance tag",
 			Config: ChannelTemplateConfig{
-				Layout: "list",
-				Header: "🏷 Clearance Sale — {{CompanyName}}",
-				Item:   "• {{Name}} ({{Strength}}) — {{Price}} ETB ⚠️ Expires {{ExpiryDate}}",
-				Footer: "Limited quantities. {{CompanyPhone}}",
-				ShowImage: false,
+				Layout:        "list",
+				Header:        "🏷 Clearance Sale — {{CompanyName}}",
+				Item:          "• {{Name}} ({{Strength}}) — {{Price}} ETB ⚠️ Expires {{ExpiryDate}}",
+				Footer:        "Limited quantities. {{CompanyPhone}}",
+				ShowImage:     false,
 				ShowBulkPrice: true,
-				ShowRxBadge: false,
+				ShowRxBadge:   false,
 				Inventory: &ChannelTemplateInventory{
-					ShowExpiryAlert: true,
+					ShowExpiryAlert:   true,
 					ExpiryWarningDays: 90,
 				},
 			},

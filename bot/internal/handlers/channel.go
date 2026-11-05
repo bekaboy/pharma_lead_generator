@@ -174,12 +174,12 @@ func (h *AdminHandler) startChannelComposer(c tb.Context) error {
 		ids = append(ids, strconv.FormatInt(t.ChatID, 10))
 	}
 	state := map[string]string{
-		"channel_company":    companyID,
-		"channel_targets":    strings.Join(ids, ","),
-		"channel_importer":   "",
-		"channel_medicines":  "",
-		"channel_body":       "",
-		"channel_template":   "",
+		"channel_company":   companyID,
+		"channel_targets":   strings.Join(ids, ","),
+		"channel_importer":  "",
+		"channel_medicines": "",
+		"channel_body":      "",
+		"channel_template":  "",
 	}
 	if err := h.fsm.SetState(ctx, c.Sender().ID, fsm.StateChannelPost, state, 0); err != nil {
 		return c.Send("Could not start the channel post. Please try again.")

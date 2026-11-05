@@ -581,12 +581,12 @@ func (h *AdminHandler) handleWebhookTest(c tb.Context) error {
 	return c.Send(b.String(), tb.ModeMarkdown)
 }
 
-
 // handleSendCommand sends a message immediately or schedules it for later.
 // Usage: /send [at <RFC3339_time>] <contact> <message>
 // Examples:
-//   /send +251911223344 Hello world
-//   /send at 2026-11-05T09:00:00Z +251911223344 Hello world
+//
+//	/send +251911223344 Hello world
+//	/send at 2026-11-05T09:00:00Z +251911223344 Hello world
 func (h *AdminHandler) handleSendCommand(c tb.Context) error {
 	ctx := context.Background()
 	ws, ok := h.requireWorkspace(c)
@@ -642,5 +642,3 @@ func (h *AdminHandler) handleSendCommand(c tb.Context) error {
 	}
 	return c.Send("✅ Message sent\nID: " + resp.ID + "\nStatus: " + resp.Status)
 }
-
-
