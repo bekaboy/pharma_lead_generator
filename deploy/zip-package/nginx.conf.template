@@ -1,5 +1,6 @@
 # Rendered to /app/nginx.conf by start-web.sh, which substitutes __PUBLIC_PORT__
-# with $PORT. `daemon off` is supplied by start-web.sh via -g.
+# with $PORT and __WEBHOOK_SECRET__ with $TELEGRAM_WEBHOOK_SECRET.
+# `daemon off` is supplied by start-web.sh via -g.
 worker_processes 1;
 error_log stderr warn;
 pid /tmp/nginx.pid;
@@ -29,6 +30,12 @@ http {
         server_name _;
 
         location ^~ /telegram/ {
+            # Validate the webhook secret token before proxying to the bot.
+            # Telegram sends it as X-Telegram-Bot-Api-Secret-Token header.
+            # If the secret is not configured (empty), allow all (bot will log a warning).
+            if ($http_x_telegram_bot_api_secret_token != "__WEBHOOK_SECRET__") {
+                return 401;
+            }
             proxy_pass http://127.0.0.1:18080;
             proxy_http_version 1.1;
             proxy_set_header Host $host;

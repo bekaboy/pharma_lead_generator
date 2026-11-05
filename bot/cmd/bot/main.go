@@ -152,25 +152,10 @@ func main() {
 		cfg.TelegramBotUsername = bot.Me.Username
 	}
 
-	// Validate the webhook secret on every incoming update. Telegram sends
-	// the secret as the X-Telegram-Bot-Api-Secret-Token header. Without this
-	// check anyone who discovers the webhook URL can POST arbitrary updates
-	// and impersonate any admin.
-	if cfg.TelegramWebhookSecret != "" {
-		bot.Use(func(next tb.HandlerFunc) tb.HandlerFunc {
-			return func(c tb.Context) error {
-				req := c.Request()
-				if req != nil {
-					hdr := req.Header.Get("X-Telegram-Bot-Api-Secret-Token")
-					if hdr != cfg.TelegramWebhookSecret {
-						log.Printf("webhook secret mismatch: got %q expected %q", hdr, cfg.TelegramWebhookSecret)
-						return c.Send("Unauthorized")
-					}
-				}
-				return next(c)
-			}
-		})
-	} else {
+	// The webhook secret is validated by nginx before the request reaches the bot.
+	// If TELEGRAM_WEBHOOK_SECRET is not set, nginx allows all requests (the bot
+	// logs a warning at startup but cannot enforce auth itself).
+	if cfg.TelegramWebhookSecret == "" {
 		log.Printf("WARNING: TELEGRAM_WEBHOOK_SECRET is not set — the webhook accepts " +
 			"unauthenticated updates, and anyone who knows the URL can impersonate an admin")
 	}
