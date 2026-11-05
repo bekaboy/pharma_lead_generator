@@ -84,6 +84,8 @@ func main() {
 	if err := authorizer.SeedStaff(context.Background()); err != nil {
 		log.Printf("could not load the admin list: %v", err)
 	}
+	// Auto-refresh staff cache every 5 minutes to pick up manual DB changes.
+	authorizer.StartAutoRefresh(context.Background())
 	if len(authz.ParseIDList(cfg.AdminIDs)) == 0 {
 		log.Println("WARNING: ADMIN_TELEGRAM_IDS is not set; admin commands are unavailable")
 	}

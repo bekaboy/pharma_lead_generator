@@ -15,6 +15,7 @@ import (
 	"context"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/httpsms/telegram-bot/internal/services"
 	tb "gopkg.in/telebot.v4"
@@ -96,6 +97,26 @@ func (a *Authorizer) Refresh(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// StartAutoRefresh begins a background goroutine that refreshes the staff
+// cache every 5 minutes. This picks up manual DB changes (e.g., direct SQL
+// updates to staff.active) without requiring a bot restart or a handler call.
+func (a *Authorizer) StartAutoRefresh(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := a.Refresh(context.Background()); err != nil {
+					log.Printf("authz auto-refresh failed: %v", err)
+				}
+			}
+		}
+	}()
 }
 
 // SeedStaff ensures the bootstrap admin IDs exist in the staff table, so they

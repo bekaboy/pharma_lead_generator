@@ -424,15 +424,34 @@ func (h *AdminHandler) SendDigest(ctx context.Context, force bool) error {
 	return nil
 }
 
-// StartDigestScheduler runs the in-process daily digest. Free Render has no
-// cron, so the process checks itself; the audit row makes it once per UTC day
-// across restarts.
+// StartDigestScheduler runs the in-process daily digest at 07:00 UTC.
+// Free Render has no cron, so the process schedules itself; the audit row
+// makes it once per UTC day across restarts.
 func (h *AdminHandler) StartDigestScheduler(ctx context.Context) {
 	if !h.cfg.AdminDigestEnabled {
 		return
 	}
-	ticker := time.NewTicker(15 * time.Minute)
+
+	// Calculate time until next 07:00 UTC
+	next7AM := func() time.Duration {
+		now := time.Now().UTC()
+		next := time.Date(now.Year(), now.Month(), now.Day(), 7, 0, 0, 0, time.UTC)
+		if now.After(next) {
+			next = next.Add(24 * time.Hour)
+		}
+		return next.Sub(now)
+	}
+
+	// Initial delay to align with 07:00 UTC
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(next7AM()):
+	}
+
+	ticker := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()
+
 	for {
 		if err := h.SendDigest(ctx, false); err != nil {
 			log.Printf("digest: %v", err)
