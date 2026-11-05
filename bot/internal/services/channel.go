@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"time"
 )
@@ -512,4 +513,193 @@ func (p *ChannelPoster) PostCard(ctx context.Context, target ChannelTarget, medi
 		return messageID, "", err
 	}
 	return messageID, postID, nil
+}
+
+// ===================== Channel Rendering Functions =====================
+// These are extracted from the handler to be usable by the scheduler.
+
+// renderChannelBody renders a default channel body from offers.
+func renderChannelBody(offers []Offer) string {
+	if len(offers) == 0 {
+		return ""
+	}
+	company := offers[0].CompanyName
+	var b strings.Builder
+	fmt.Fprintf(&b, "🏷 *Pharmacy offers* — %s\n\n", escapeMD(company))
+	for _, o := range offers {
+		fmt.Fprintf(&b, "• *%s*", escapeMD(o.Name))
+		if o.Price > 0 {
+			fmt.Fprintf(&b, " — %.2f ETB", o.Price)
+		}
+		if o.BulkPrice > 0 {
+			fmt.Fprintf(&b, " (bulk %.2f)", o.BulkPrice)
+		}
+		if o.UnitsPerBox > 0 {
+			fmt.Fprintf(&b, " · %d/box", o.UnitsPerBox)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\nOrder through your supplier.")
+	return b.String()
+}
+
+// renderChannelBodyWithTemplate renders the channel body using a template config.
+// This is a standalone version adapted from the handler.
+func renderChannelBodyWithTemplate(offers []Offer, config ChannelTemplateConfig, grouping *ChannelGroupingConfig, inventory *ChannelInventoryFilter) string {
+	if len(offers) == 0 {
+		return ""
+	}
+	var b strings.Builder
+
+	// Header
+	if strings.TrimSpace(config.Header) != "" {
+		company := ""
+		if len(offers) > 0 {
+			company = offers[0].CompanyName
+		}
+		header := strings.ReplaceAll(config.Header, "{{CompanyName}}", escapeMD(company))
+		header = strings.ReplaceAll(header, "{{Category}}", "Products")
+		b.WriteString(header + "\n\n")
+	}
+
+	// Handle grouping
+	if grouping != nil && grouping.ByField != "" {
+		groups := groupOffers(offers, grouping.ByField, grouping.SortBy, grouping.MaxPerGroup)
+		for _, grp := range groups {
+			if grouping.ShowHeaders && strings.TrimSpace(grouping.HeaderFmt) != "" {
+				groupLabel := strings.ReplaceAll(grouping.HeaderFmt, "{{"+grouping.ByField+"}}", grp.GroupKey)
+				b.WriteString(fmt.Sprintf("\n📂 *%s*\n", escapeMD(groupLabel)))
+			}
+			for _, o := range grp.Offers {
+				b.WriteString(renderOfferLine(o, config, inventory))
+			}
+		}
+	} else {
+		for _, o := range offers {
+			b.WriteString(renderOfferLine(o, config, nil))
+		}
+	}
+
+	// Footer
+	if strings.TrimSpace(config.Footer) != "" && len(offers) > 0 {
+		o := offers[0]
+		footer := config.Footer
+		footer = strings.ReplaceAll(footer, "{{UnitsPerBox}}", fmt.Sprintf("%d", o.UnitsPerBox))
+		footer = strings.ReplaceAll(footer, "{{BoxesPerCarton}}", fmt.Sprintf("%d", o.BoxesPerCarton))
+		footer = strings.ReplaceAll(footer, "{{CompanyPhone}}", "")
+		b.WriteString("\n" + footer + "\n")
+	}
+
+	b.WriteString("\nOrder through your supplier.")
+	return b.String()
+}
+
+// renderOfferLine renders a single offer line using the template's item format.
+func renderOfferLine(o Offer, config ChannelTemplateConfig, inventory *ChannelInventoryFilter) string {
+	item := config.Item
+
+	// Basic replacements
+	item = strings.ReplaceAll(item, "{{Name}}", escapeMD(o.Name))
+	item = strings.ReplaceAll(item, "{{GenericName}}", escapeMD(o.GenericName))
+	item = strings.ReplaceAll(item, "{{Strength}}", escapeMD(o.Strength))
+	item = strings.ReplaceAll(item, "{{DosageForm}}", escapeMD("")) // Not in Offer
+	item = strings.ReplaceAll(item, "{{Brand}}", escapeMD(o.Brand))
+	item = strings.ReplaceAll(item, "{{Price}}", fmt.Sprintf("%.2f", o.Price))
+	item = strings.ReplaceAll(item, "{{BulkPrice}}", fmt.Sprintf("%.2f", o.BulkPrice))
+	item = strings.ReplaceAll(item, "{{UnitsPerBox}}", fmt.Sprintf("%d", o.UnitsPerBox))
+	item = strings.ReplaceAll(item, "{{BoxesPerCarton}}", fmt.Sprintf("%d", o.BoxesPerCarton))
+
+	// Conditional fields
+	if config.ShowRxBadge {
+		item = strings.ReplaceAll(item, "{{#if RxBadge}} 🔴 Rx{{/if}}", " 🔴 Rx")
+	} else {
+		item = strings.ReplaceAll(item, "{{#if RxBadge}} 🔴 Rx{{/if}}", "")
+	}
+
+	if config.ShowBulkPrice && o.BulkPrice > 0 {
+		item = strings.ReplaceAll(item, "{{#if BulkPrice}} (Bulk {{BulkPrice}} ETB){{/if}}", fmt.Sprintf(" (Bulk %.2f ETB)", o.BulkPrice))
+	} else {
+		item = strings.ReplaceAll(item, "{{#if BulkPrice}} (Bulk {{BulkPrice}} ETB){{/if}}", "")
+	}
+
+	return "• " + item + "\n"
+}
+
+// groupOffers groups offers by a field.
+func groupOffers(offers []Offer, byField, sortBy string, maxPerGroup int) []OfferGroup {
+	groups := make(map[string]*OfferGroup)
+
+	for _, o := range offers {
+		key := ""
+		switch byField {
+		case "category":
+			key = o.ProductType
+		case "manufacturer":
+			key = "" // Not in Offer
+		case "dosage_form":
+			key = "" // Not in Offer
+		case "rx_required":
+			key = "" // Not in Offer
+		case "product_type":
+			key = o.ProductType
+		default:
+			key = o.ProductType
+		}
+		if key == "" {
+			key = "Uncategorized"
+		}
+
+		grp, ok := groups[key]
+		if !ok {
+			grp = &OfferGroup{GroupKey: key, GroupLabel: key}
+			groups[key] = grp
+		}
+
+		if maxPerGroup > 0 && len(grp.Offers) >= maxPerGroup {
+			continue
+		}
+		grp.Offers = append(grp.Offers, o)
+	}
+
+	// Convert to slice
+	result := make([]OfferGroup, 0, len(groups))
+	for _, grp := range groups {
+		// Sort within group
+		sort.Slice(grp.Offers, func(i, j int) bool {
+			return grp.Offers[i].Name < grp.Offers[j].Name
+		})
+		result = append(result, *grp)
+	}
+
+	// Sort groups by label
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].GroupLabel < result[j].GroupLabel
+	})
+
+	return result
+}
+
+// renderChannelContact renders contact info from a company profile.
+func renderChannelContact(profile *CompanyProfile) string {
+	if profile == nil {
+		return ""
+	}
+	var parts []string
+	if v := strings.TrimSpace(profile.Location); v != "" {
+		parts = append(parts, "📍 "+escapeMD(v))
+	}
+	if v := strings.TrimSpace(profile.Phone); v != "" {
+		parts = append(parts, "📞 "+escapeMD(v))
+	}
+	if v := strings.TrimSpace(profile.Website); v != "" {
+		parts = append(parts, "🌐 "+escapeMD(v))
+	}
+	return strings.Join(parts, "\n")
+}
+
+// escapeMD escapes Markdown special characters for Telegram.
+// Moved here from handlers to be available to services.
+func escapeMD(s string) string {
+	r := strings.NewReplacer("_", "\\_", "*", "\\*", "`", "\\`", "[", "\\[")
+	return r.Replace(s)
 }
