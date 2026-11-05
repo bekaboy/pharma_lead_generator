@@ -21,13 +21,52 @@ type CompanyHandler struct {
 	bot      *tb.Bot
 	supabase *services.SupabaseClient
 	fsm      *fsm.Manager
+	// r2 is the object store for licences and product photos. It may be nil,
+	// in which case uploads are refused with a clear message rather than
+	// failing at storage time with a credentials error.
+	r2 *services.R2Client
+	// imports routes CSV and Excel uploads to the staged import flow, so a bulk
+	// catalogue upload is previewed before it is written rather than applied
+	// straight through. Optional: without it uploads fall back to the original
+	// importer.
+	imports *AdminHandler
+	// admin lets /start route an operator to the dashboard. It is the same
+	// handler WithImportHandler already attaches, so the wizard and the
+	// dashboard share one instance.
+	admin *AdminHandler
+	// buyers routes a linked contact to the wholesaler menu instead of the
+	// company registration conversation. Optional: without it /start falls back
+	// to the company flow.
+	buyers *BuyerHandler
+	// importer routes a bound importer to their own menu.
+	importer *ImporterHandler
 }
 
-func NewCompanyHandler(bot *tb.Bot, supabase *services.SupabaseClient, fsm *fsm.Manager) *CompanyHandler {
+// WithImporterHandler attaches the importer path to /start.
+func (h *CompanyHandler) WithImporterHandler(importer *ImporterHandler) *CompanyHandler {
+	h.importer = importer
+	return h
+}
+
+// WithBuyerHandler attaches the wholesaler path to /start.
+func (h *CompanyHandler) WithBuyerHandler(buyers *BuyerHandler) *CompanyHandler {
+	h.buyers = buyers
+	return h
+}
+
+// WithImportHandler attaches the staged import path to the upload router.
+func (h *CompanyHandler) WithImportHandler(admin *AdminHandler) *CompanyHandler {
+	h.imports = admin
+	h.admin = admin
+	return h
+}
+
+func NewCompanyHandler(bot *tb.Bot, supabase *services.SupabaseClient, fsm *fsm.Manager, r2 *services.R2Client) *CompanyHandler {
 	return &CompanyHandler{
 		bot:      bot,
 		supabase: supabase,
 		fsm:      fsm,
+		r2:       r2,
 	}
 }
 
@@ -41,7 +80,18 @@ func (h *CompanyHandler) RegisterRoutes() {
 	h.bot.Handle(&tb.ReplyButton{Text: "❌ Cancel"}, h.handleCancel)
 	h.bot.Handle(&tb.ReplyButton{Text: "⏭️ Skip"}, h.handleSkip)
 	h.bot.Handle(&tb.ReplyButton{Text: "❓ Help"}, h.handleHelp)
-	h.bot.Handle(tb.OnDocument, h.HandleDocument)
+	// One router for every inbound file.
+	//
+	// telebot stores handlers in a map keyed by event name, so tb.OnDocument
+	// has exactly one handler: registering HandleDocument for CSV and something
+	// else for licences separately would mean the second silently replaced the
+	// first. handleUpload fans out internally by file type instead.
+	//
+	// tb.OnPhoto is the other half: a camera tap or gallery pick arrives as a
+	// photo, not a document, so without it the most natural way to photograph a
+	// licence did nothing at all.
+	h.bot.Handle(tb.OnDocument, h.handleUpload)
+	h.bot.Handle(tb.OnPhoto, h.handleUpload)
 }
 
 // requireActiveCompany resolves the sender's organisation and enforces the
@@ -72,14 +122,51 @@ func (h *CompanyHandler) requireActiveCompany(ctx context.Context, c tb.Context)
 }
 
 func (h *CompanyHandler) handleStart(c tb.Context) error {
+	// An operator pressing /start wants the dashboard, not the company
+	// registration conversation. They are the one user for whom that flow is
+	// meaningless: they do not own an organisation, they administer all of
+	// them. Without this, /start answered "you are not registered yet" to the
+	// person who manages every registration in the system.
+	if h.admin != nil && h.admin.authz.IsAdmin(context.Background(), c.Sender().ID) {
+		return h.admin.renderAdminEntry(c)
+	}
+
 	args := strings.Fields(c.Text())
 	if len(args) > 1 {
+		// A deep link carries a namespaced payload, an invite code does not.
+		// Dispatching here is what keeps self-linking possible at all: this is
+		// the only /start handler registered, since telebot stores handlers in
+		// a map keyed by event name and a second registration would silently
+		// replace this one.
+		if _, ok := services.ParseSelfLink(args[1]); ok && h.imports != nil {
+			return h.imports.handleSelfLink(c)
+		}
+		if token, ok := strings.CutPrefix(args[1], "i_"); ok && h.importer != nil {
+			return h.importer.HandleInviteStart(c, token)
+		}
 		inviteCode := args[1]
 		return h.startRegistration(c, inviteCode)
 	}
 
-	// Check if already registered
+	// A linked wholesaler pressing /start wants their offers, not a company
+	// registration. The check must come after the deep-link branch above:
+	// /start b_<phone> is how they become linked in the first place, and
+	// /start <invite_code> is still a company registration.
 	ctx := context.Background()
+	if h.importer != nil {
+		profile, err := h.supabase.FindImporterForChat(ctx, c.Sender().ID)
+		if err == nil && profile != nil {
+			return h.importer.RenderBoundMenu(c)
+		}
+	}
+	if h.buyers != nil {
+		buyer, err := h.supabase.FindBuyerByChatID(ctx, c.Sender().ID)
+		if err == nil && buyer != nil {
+			return h.buyers.RenderMenu(c)
+		}
+	}
+
+	// Check if already registered
 	company, status, err := h.supabase.GetCompanyForChat(ctx, c.Sender().ID)
 	if err != nil {
 		return c.Send("Error checking registration. Try again later.")
@@ -210,7 +297,7 @@ func (h *CompanyHandler) handleCatalog(c tb.Context) error {
 		return nil
 	}
 
-	medicines, err := h.supabase.ListMedicines(ctx, company.ID)
+	medicines, err := h.supabase.ListMedicines(ctx, company.ID, services.MaxCatalogueLoad)
 	if err != nil {
 		return c.Send("Error loading catalog.")
 	}
@@ -239,6 +326,14 @@ func (h *CompanyHandler) handleAddMedicine(c tb.Context) error {
 	company := h.requireActiveCompany(ctx, c)
 	if company == nil {
 		return nil
+	}
+
+	// Importers use the shared 15-field builder so their rows start submitted
+	// for review. The legacy flow remains reachable only by owners.
+	if h.importer != nil {
+		if profile, err := h.supabase.FindImporterForChat(ctx, c.Sender().ID); err == nil && profile != nil {
+			return h.importer.StartAddProduct(c)
+		}
 	}
 
 	if err := h.fsm.StartAddMedicine(ctx, c.Sender().ID); err != nil {
@@ -301,10 +396,10 @@ func (h *CompanyHandler) handleBulkUpload(c tb.Context) error {
 	}
 
 	return c.Send(
-		"📤 *Bulk Upload*\n\nSend a CSV file with columns:\n"+
-			"name,category,unit,price,stock,expiry,notes\n\n"+
-			"Example:\n"+
-			`VICRYL 2/0C,SUTURE,box,430,100,2025-12-31,"Size 2/0"`, keyboards.CancelKeyboard(),
+		"📤 *Bulk Upload*\n\nSend a CSV file with these columns:\n"+
+			strings.Join(importer.ProductCatalogueColumns, ",")+"\n\n"+
+			"A row needs a name, generic_name or equipment_name; brand alone is not enough. "+
+			"Columns you leave out are preserved when updating an existing product.", keyboards.CancelKeyboard(),
 		tb.ModeMarkdown,
 	)
 }
@@ -376,8 +471,7 @@ func (h *CompanyHandler) handleHelp(c tb.Context) error {
 📊 Stock Alert - Set low-stock notifications
 
 *CSV Format for Bulk Upload:*
-name,category,unit,price,stock,expiry,notes
-VICRYL 2/0C,SUTURE,box,430,100,2025-12-31,"Size 2/0"
+generic_name,equipment_name,brand,dosage_form,strength,equipment_info,expiry,manufactured_country,price,bulk_price,bulk_min_qty,units_per_box,boxes_per_carton
 
 *Tips:*
 - Use Skip to skip optional fields
@@ -459,7 +553,9 @@ func (h *CompanyHandler) HandleDocument(c tb.Context) error {
 	}
 
 	return c.Send(fmt.Sprintf(
-		"❌ Unrecognised CSV.\n\n*Product catalogue* header:\n`%s`\n\n*Contact list* header:\n`%s`",
+		"❌ Unrecognised CSV.\n\n*Product catalogue* header:\n`%s`\n\n"+
+			"A product row needs a name, generic_name or equipment_name; brand alone is not enough.\n\n"+
+			"*Contact list* header:\n`%s`",
 		strings.Join(importer.MedicineColumns, ","), strings.Join(importer.BuyerColumns, ",")))
 }
 

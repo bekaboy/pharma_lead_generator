@@ -16,7 +16,7 @@ func TestMemoryStoreRoundTrip(t *testing.T) {
 	}
 
 	if err := s.SetFSM(ctx, &services.FSMState{
-		UserID: 42, State: StateComposeCampaign,
+		UserID: 42, State: StateCompanySetup,
 		Data: map[string]string{"body": "hello"}, Step: 2,
 	}); err != nil {
 		t.Fatalf("SetFSM: %v", err)
@@ -26,7 +26,7 @@ func TestMemoryStoreRoundTrip(t *testing.T) {
 	if err != nil || got == nil {
 		t.Fatalf("GetFSM after set: %v,%v", got, err)
 	}
-	if got.State != StateComposeCampaign || got.Step != 2 || got.Data["body"] != "hello" {
+	if got.State != StateCompanySetup || got.Step != 2 || got.Data["body"] != "hello" {
 		t.Fatalf("unexpected round-trip result: %+v", got)
 	}
 

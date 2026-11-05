@@ -23,7 +23,9 @@ func NewProductHandler(bot *tb.Bot, supabase *services.SupabaseClient, owner *Co
 }
 
 func (h *productHandler) RegisterRoutes() {
-	h.bot.Handle("/products", h.handleProducts)
+	// /products belongs to the operator catalogue. An owner reaches their own
+	// catalogue from the "📦 Catalog" reply button, so registering the owner
+	// handler here would silently replace the admin one.
 	h.bot.Handle("/products/submit", h.handleSubmit)
 	h.bot.Handle("/products/pending", h.handlePendingReviews)
 }

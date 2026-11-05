@@ -2,25 +2,24 @@ package handlers
 
 import (
 	"context"
-	"strings"
 
 	"github.com/httpsms/telegram-bot/internal/fsm"
 	tb "gopkg.in/telebot.v4"
 )
 
-// TextRouter owns the free-text endpoint so company and promoter conversations
+// TextRouter owns the free-text endpoint so company and admin conversations
 // cannot both claim it. Only one handler may register tb.OnText, so routing is
 // decided here based on the active FSM state.
 type TextRouter struct {
 	bot          *tb.Bot
 	company      *CompanyHandler
-	promoter     *PromoterHandler
 	registration *registrationHandler
+	admin        *AdminHandler
 	fsm          *fsm.Manager
 }
 
-func NewTextRouter(bot *tb.Bot, company *CompanyHandler, promoter *PromoterHandler, registration *registrationHandler, manager *fsm.Manager) *TextRouter {
-	return &TextRouter{bot: bot, company: company, promoter: promoter, registration: registration, fsm: manager}
+func NewTextRouter(bot *tb.Bot, company *CompanyHandler, registration *registrationHandler, admin *AdminHandler, manager *fsm.Manager) *TextRouter {
+	return &TextRouter{bot: bot, company: company, registration: registration, admin: admin, fsm: manager}
 }
 
 func (r *TextRouter) Register() {
@@ -28,8 +27,12 @@ func (r *TextRouter) Register() {
 }
 
 func (r *TextRouter) Handle(c tb.Context) error {
-	// Promoter flows must win, otherwise a promoter part-way through a campaign
-	// would have their replies swallowed by the company flow.
+	if r.admin != nil {
+		if handled, err := r.admin.handleMenuText(c); handled {
+			return err
+		}
+	}
+
 	state, err := r.fsm.GetCurrentState(context.Background(), c.Sender().ID)
 
 	// Owner self-registration consumes the company name; it runs before the
@@ -40,8 +43,36 @@ func (r *TextRouter) Handle(c tb.Context) error {
 		}
 	}
 
-	if err == nil && strings.HasPrefix(state, "compose_") {
-		return r.promoter.HandleText(c)
+	// The admin builders consume free text too. They are routed here rather than
+	// registered as a second tb.OnText handler, because telebot keys handlers by
+	// event name and a second registration would silently replace this one and
+	// break every other conversation.
+	if err == nil {
+		switch state {
+		case fsm.StateCompanySetup:
+			return r.admin.HandleText(c)
+		case fsm.StateProductCreate, fsm.StateProductReview, fsm.StateProductImage:
+			return r.admin.HandleText(c)
+		case fsm.StateProductPaste:
+			return r.admin.HandleProductPasteText(c)
+		case fsm.StateProductRawEdit:
+			return r.admin.HandleProductRawEditText(c)
+		case fsm.StateContacts:
+			return r.admin.HandleContactsText(c, c.Text())
+		case fsm.StateContactsCheck:
+			return r.admin.HandleContactsCheckText(c, c.Text())
+		case fsm.StateOrgSearch:
+			return r.admin.HandleOrgSearchText(c, c.Text())
+		case fsm.StateStaffAdd:
+			return r.admin.HandleStaffAddText(c, c.Text())
+		case fsm.StateOrgEditField, fsm.StateProductEditField:
+			return r.admin.HandleText(c)
+		case fsm.StateProductSearch:
+			return r.admin.HandleProductSearchText(c, c.Text())
+		case fsm.StateOrgLicenceUpload:
+			return r.admin.handleOrgLicenceUploadText(c, c.Text())
+		}
 	}
+
 	return r.company.HandleText(c)
 }

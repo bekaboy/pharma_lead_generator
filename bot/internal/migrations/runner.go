@@ -21,8 +21,8 @@ var files embed.FS
 // (IF NOT EXISTS / IF EXISTS), so a partially-applied file can be re-run.
 //
 // The API's GORM automigrate does not own the bot's tables (companies,
-// buyers, medicines, campaigns, staff, audit_log); this is the only thing that
-// creates them, so a fresh database relies on it.
+// buyers, medicines, staff, audit_log); this is the only thing that creates
+// them, so a fresh database relies on it.
 func Run(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err := pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (

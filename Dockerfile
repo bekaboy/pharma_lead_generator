@@ -68,11 +68,12 @@ COPY deploy/zip-package/nginx.conf.template /app/nginx.conf.template
 COPY deploy/zip-package/start-api.sh /app/start-api.sh
 COPY deploy/zip-package/start-bot.sh /app/start-bot.sh
 COPY deploy/zip-package/start-web.sh /app/start-web.sh
+COPY deploy/zip-package/start-keepalive.sh /app/start-keepalive.sh
 
 # API calls godotenv.Load at boot; an empty .env keeps it from fataling
 RUN touch /app/.env
 
-RUN chmod +x /app/start-api.sh /app/start-bot.sh /app/start-web.sh && \
+RUN chmod +x /app/start-api.sh /app/start-bot.sh /app/start-web.sh /app/start-keepalive.sh && \
     adduser -D -g '' appuser && \
     chown -R appuser:appuser /app
 

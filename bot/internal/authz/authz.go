@@ -38,20 +38,26 @@ func (r Role) atLeast(want Role) bool {
 	return order[r] >= order[want]
 }
 
-// Authorizer resolves a Telegram user to a role.
+// Membership is one Telegram user's role inside one workspace.
+type Membership struct {
+	WorkspaceID string
+	Role        Role
+}
+
+// Authorizer resolves a Telegram user to a role and a workspace.
 type Authorizer struct {
 	supabase *services.SupabaseClient
 	// bootstrapAdmins are Telegram IDs allowed before the staff table is
 	// populated. Empty means no admin access at all.
 	bootstrapAdmins map[int64]bool
-	staff           map[int64]Role
+	staff           map[int64]Membership
 }
 
 func New(supabase *services.SupabaseClient, bootstrapIDs []int64) *Authorizer {
 	return &Authorizer{
 		supabase:        supabase,
 		bootstrapAdmins: toSet(bootstrapIDs),
-		staff:           map[int64]Role{},
+		staff:           map[int64]Membership{},
 	}
 }
 
@@ -67,17 +73,26 @@ func toSet(ids []int64) map[int64]bool {
 
 // Refresh reloads the staff table. Called at boot and after any staff change so
 // revoking an admin takes effect without a redeploy.
+//
+// Each row carries its workspace, so one admin's membership can never be
+// interpreted as another's.
 func (a *Authorizer) Refresh(ctx context.Context) error {
-	staff, err := a.supabase.ListStaff(ctx)
+	spaces, err := a.supabase.ListWorkspaces(ctx)
 	if err != nil {
 		// Keep the bootstrap allowlist usable if the table is unreachable, but
 		// never silently grant more access than configured.
 		return err
 	}
-	a.staff = make(map[int64]Role, len(staff))
-	for _, s := range staff {
-		if s.Active {
-			a.staff[s.TelegramID] = Role(s.Role)
+	a.staff = make(map[int64]Membership)
+	for _, w := range spaces {
+		staff, err := a.supabase.ListStaff(ctx, w.ID)
+		if err != nil {
+			return err
+		}
+		for _, s := range staff {
+			if s.Active {
+				a.staff[s.TelegramID] = Membership{WorkspaceID: w.ID, Role: Role(s.Role)}
+			}
 		}
 	}
 	return nil
@@ -102,25 +117,44 @@ func (a *Authorizer) SeedStaff(ctx context.Context) error {
 	return a.Refresh(ctx)
 }
 
-// RoleFor resolves a Telegram user ID to its highest role.
-func (a *Authorizer) RoleFor(ctx context.Context, telegramID int64) Role {
-	if role, ok := a.staff[telegramID]; ok {
-		return role
+// MembershipFor resolves a Telegram user ID to its workspace and role.
+//
+// Staff rows are authoritative. A bootstrap id that has not been written to the
+// staff table yet still resolves to the workspace it owns, so the very first
+// boot cannot lock the operator out.
+func (a *Authorizer) MembershipFor(ctx context.Context, telegramID int64) Membership {
+	if m, ok := a.staff[telegramID]; ok {
+		return m
 	}
-	if a.bootstrapAdmins[telegramID] {
-		return RoleAdmin
+	if a.bootstrapAdmins[telegramID] && a.supabase != nil {
+		// The staff row may not exist yet on a very first boot. The workspace
+		// owned by this Telegram id is still the correct tenant.
+		if w, err := a.supabase.GetWorkspaceByTelegramID(ctx, telegramID); err == nil && w != nil {
+			return Membership{WorkspaceID: w.ID, Role: RoleAdmin}
+		}
 	}
 
 	// Fail closed: if the membership lookup cannot be performed, nobody is an
 	// owner. Guessing here would grant access on a transient database error.
 	if a.supabase == nil {
-		return RoleNone
+		return Membership{}
 	}
 	company, err := a.supabase.GetActiveCompanyByChatID(ctx, telegramID)
 	if err != nil || company == nil {
-		return RoleNone
+		return Membership{}
 	}
-	return RoleCompanyOwner
+	return Membership{Role: RoleCompanyOwner}
+}
+
+// RoleFor resolves a Telegram user ID to its highest role.
+func (a *Authorizer) RoleFor(ctx context.Context, telegramID int64) Role {
+	return a.MembershipFor(ctx, telegramID).Role
+}
+
+// WorkspaceID returns the workspace a Telegram user belongs to, or "" when the
+// user is not an active member of one.
+func (a *Authorizer) WorkspaceID(ctx context.Context, telegramID int64) string {
+	return a.MembershipFor(ctx, telegramID).WorkspaceID
 }
 
 // Guard wraps a handler so it only runs for callers holding at least wantRole.

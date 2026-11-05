@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/httpsms/telegram-bot/internal/services"
-	tb "gopkg.in/telebot.v4"
 )
 
 // ===================== State Definitions =====================
@@ -21,13 +20,42 @@ const (
 	StateAddMedicine         = "add_medicine"
 	StateEditMedicine        = "edit_medicine"
 	StateBulkUpload          = "bulk_upload"
-	StateComposeCampaign     = "compose_campaign"
-	StateComposeSelectCo     = "compose_select_company"
-	StateComposeSelectMed    = "compose_select_medicines"
-	StateComposeTemplate     = "compose_template"
-	StateComposePreview      = "compose_preview"
-	StateComposeRecipients   = "compose_recipients"
-	StateComposeConfirm      = "compose_confirm"
+	// Admin-driven builders: a guided pass over the fields /org new and
+	// /product add cannot accept on one command line.
+	StateCompanySetup  = "company_setup"
+	StateProductCreate = "product_create"
+	// StateProductImage is the final, skippable step after a manual product
+	// has been created: the product row exists, but its picture does not yet.
+	StateProductImage = "product_image"
+	// The contacts stage: no per-row questions, but tracked so an
+	// interrupted onboarding can be resumed.
+	StateContacts = "contacts"
+	// StateContactsCheck is the operator's customer-contact lookup and append
+	// flow. It is intentionally not part of onboarding.
+	StateContactsCheck = "contacts_check"
+	// A free-text search over organisations, started from the search button.
+	StateOrgSearch = "org_search"
+	// StateStaffAdd is the one-value prompt behind the staff screen's Add
+	// button: the Telegram id cannot be a button, so the next text is consumed
+	// here rather than by the owner flows.
+	StateStaffAdd = "staff_add"
+	// A single organisation field being edited from the profile card. The
+	// field name and organisation travel in Data, so one state covers every
+	// editable column rather than one state per column.
+	StateOrgEditField = "org_edit_field"
+	// A licence upload opened from the organisation card. The company travels
+	// in Data, so a JPG sent as a document is not mistaken for a product image.
+	StateOrgLicenceUpload = "org_licence_upload"
+	// The same for one product field. The product and field travel in Data.
+	StateProductEditField = "product_edit_field"
+	StateProductSearch    = "product_search"
+	StateProductPaste     = "product_paste"
+	StateProductRawEdit   = "product_raw_edit"
+	StateProductReview    = "product_review"
+	// The channel composer: importer, selected products and destination travel
+	// in Data. Every step is a button, so the state is a scratchpad rather than
+	// a text prompt.
+	StateChannelPost = "channel_post"
 )
 
 const (
@@ -39,15 +67,6 @@ const (
 	StepAddMedicineUnit     = 6
 	StepAddMedicineNotes    = 7
 	StepAddMedicineConfirm  = 8
-)
-
-const (
-	StepComposeCompany    = 1
-	StepComposeMedicines  = 2
-	StepComposeTemplate   = 3
-	StepComposePreview    = 4
-	StepComposeRecipients = 5
-	StepComposeConfirm    = 6
 )
 
 // ===================== FSM Manager =====================
@@ -243,85 +262,6 @@ func (m *Manager) GetMedicineData(ctx context.Context, userID int64) (map[string
 	return fsm.Data, nil
 }
 
-// ===================== Compose Campaign Flow =====================
-
-func (m *Manager) StartComposeCampaign(ctx context.Context, userID int64) error {
-	return m.SetState(ctx, userID, StateComposeCampaign, map[string]string{
-		"step": strconv.Itoa(StepComposeCompany),
-	}, StepComposeCompany)
-}
-
-func (m *Manager) HandleComposeStep(ctx context.Context, userID int64, input string) (string, error) {
-	fsm, err := m.GetState(ctx, userID)
-	if err != nil || fsm == nil {
-		return "", fmt.Errorf("no active flow")
-	}
-
-	step := fsm.Step
-	switch step {
-	case StepComposeCompany:
-		fsm.Data["company_id"] = strings.TrimSpace(input)
-		fsm.Step = StepComposeMedicines
-		if err := m.redis.SetFSM(ctx, fsm); err != nil {
-			return "", err
-		}
-		return "Enter medicine IDs (comma-separated) or 'all':", nil
-
-	case StepComposeMedicines:
-		fsm.Data["medicine_ids"] = strings.TrimSpace(input)
-		fsm.Step = StepComposeTemplate
-		if err := m.redis.SetFSM(ctx, fsm); err != nil {
-			return "", err
-		}
-		return "Enter template name (promo_standard, flash_sale, new_stock, custom):", nil
-
-	case StepComposeTemplate:
-		fsm.Data["template"] = strings.TrimSpace(input)
-		fsm.Step = StepComposePreview
-		if err := m.redis.SetFSM(ctx, fsm); err != nil {
-			return "", err
-		}
-		return "__PREVIEW__", nil
-
-	case StepComposePreview:
-		if strings.ToLower(strings.TrimSpace(input)) != "yes" {
-			m.ClearState(ctx, userID)
-			return "Cancelled.", nil
-		}
-		fsm.Step = StepComposeRecipients
-		if err := m.redis.SetFSM(ctx, fsm); err != nil {
-			return "", err
-		}
-		return "Enter recipient filter (all, region:Addis, tag:pharmacy) or 'all':", nil
-
-	case StepComposeRecipients:
-		fsm.Data["recipients"] = strings.TrimSpace(input)
-		fsm.Step = StepComposeConfirm
-		if err := m.redis.SetFSM(ctx, fsm); err != nil {
-			return "", err
-		}
-		return "__CONFIRM__", nil
-
-	case StepComposeConfirm:
-		if strings.ToLower(strings.TrimSpace(input)) != "yes" {
-			m.ClearState(ctx, userID)
-			return "Cancelled.", nil
-		}
-		return "__COMPLETE__", nil
-
-	default:
-		return "Unknown step. Cancelling.", nil
-	}
-}
-
-func (m *Manager) GetComposeData(ctx context.Context, userID int64) (map[string]string, error) {
-	fsm, err := m.GetState(ctx, userID)
-	if err != nil || fsm == nil {
-		return nil, err
-	}
-	return fsm.Data, nil
-}
-
 // ===================== Helpers =====================
 
 func (m *Manager) IsInFlow(ctx context.Context, userID int64) (bool, error) {
@@ -340,59 +280,56 @@ func (m *Manager) GetCurrentState(ctx context.Context, userID int64) (string, er
 	return fsm.State, nil
 }
 
-// ===================== Inline Keyboard Helpers =====================
+// ===================== Active entity context =====================
 
-func CompanySelectKeyboard(companies []*services.Company) *tb.ReplyMarkup {
-	m := &tb.ReplyMarkup{}
-	var rows []tb.Row
-	for _, c := range companies {
-		btn := m.Data(fmt.Sprintf("%s (%s)", c.Name, c.InviteCode), fmt.Sprintf("company:%s", c.ID))
-		rows = append(rows, m.Row(btn))
+// Keys used in the active context map.
+const (
+	ActiveKeyOrg     = "org"
+	ActiveKeyProduct = "product"
+)
+
+// SetActiveOrg records which organisation the operator is working on, so a bare
+// file upload knows where to land without the operator restating it.
+func (m *Manager) SetActiveOrg(ctx context.Context, userID int64, orgShort string) error {
+	current, _ := m.redis.GetActiveContext(ctx, userID)
+	if current == nil {
+		current = map[string]string{}
 	}
-	btn := m.Data("Cancel", "cancel")
-	rows = append(rows, m.Row(btn))
-	m.Inline(rows...)
-	return m
+	current[ActiveKeyOrg] = orgShort
+	return m.redis.SetActiveContext(ctx, userID, current)
 }
 
-func MedicineSelectKeyboard(medicines []*services.Medicine, selected []string) *tb.ReplyMarkup {
-	m := &tb.ReplyMarkup{}
-	var rows []tb.Row
-	for _, med := range medicines {
-		checked := ""
-		for _, s := range selected {
-			if s == med.ID {
-				checked = "✅ "
-				break
-			}
-		}
-		btn := m.Data(fmt.Sprintf("%s%s - %s ETB", checked, med.Name, formatPrice(med.Price)), fmt.Sprintf("med:%s", med.ID))
-		rows = append(rows, m.Row(btn))
+// ActiveOrgShort returns the organisation the operator last opened, or "".
+func (m *Manager) ActiveOrgShort(ctx context.Context, userID int64) string {
+	current, err := m.redis.GetActiveContext(ctx, userID)
+	if err != nil || current == nil {
+		return ""
 	}
-	rows = append(rows, m.Row(m.Data("Done", "med_done"), m.Data("Cancel", "cancel")))
-	m.Inline(rows...)
-	return m
+	return current[ActiveKeyOrg]
 }
 
-func TemplateSelectKeyboard() *tb.ReplyMarkup {
-	m := &tb.ReplyMarkup{}
-	rows := []tb.Row{
-		m.Row(m.Data("Promo Standard", "tmpl:promo_standard"), m.Data("Flash Sale", "tmpl:flash_sale")),
-		m.Row(m.Data("New Stock", "tmpl:new_stock"), m.Data("Custom", "tmpl:custom")),
-		m.Row(m.Data("Cancel", "cancel")),
+// SetActiveProduct records which product the operator last opened, so an
+// attached photo attaches to it.
+func (m *Manager) SetActiveProduct(ctx context.Context, userID int64, productShort string) error {
+	current, _ := m.redis.GetActiveContext(ctx, userID)
+	if current == nil {
+		current = map[string]string{}
 	}
-	m.Inline(rows...)
-	return m
+	current[ActiveKeyProduct] = productShort
+	return m.redis.SetActiveContext(ctx, userID, current)
 }
 
-func ConfirmKeyboard(action string) *tb.ReplyMarkup {
-	m := &tb.ReplyMarkup{}
-	m.Inline(
-		m.Row(m.Data("✅ Yes", fmt.Sprintf("confirm:%s:yes", action)), m.Data("❌ No", fmt.Sprintf("confirm:%s:no", action))),
-	)
-	return m
+// ActiveProductShort returns the product the operator last opened, or "".
+func (m *Manager) ActiveProductShort(ctx context.Context, userID int64) string {
+	current, err := m.redis.GetActiveContext(ctx, userID)
+	if err != nil || current == nil {
+		return ""
+	}
+	return current[ActiveKeyProduct]
 }
 
-func formatPrice(price float64) string {
-	return fmt.Sprintf("%.2f", price)
+// ClearActiveContext forgets both the organisation and product the operator was
+// last viewing, so a later upload cannot silently attach to a stale entity.
+func (m *Manager) ClearActiveContext(ctx context.Context, userID int64) error {
+	return m.redis.ClearActiveContext(ctx, userID)
 }

@@ -83,7 +83,15 @@ func (h *registrationHandler) HandleSelfRegisterText(c tb.Context) (bool, error)
 		return true, c.Send("That name is too long. Please use 120 characters or fewer.")
 	}
 
-	company, err := h.supabase.SelfRegisterCompany(ctx, name, "", userID)
+	// Self-registration is public: the sender is a company owner, not staff, so
+	// there is no workspace on their Telegram account. New registrations land
+	// in the oldest workspace (the original operator's tenant), which is where
+	// the legacy flow has always put them.
+	ws, err := h.supabase.DefaultWorkspaceID(ctx)
+	if err != nil {
+		return true, c.Send("❌ Registration is not configured yet. Please try again later.")
+	}
+	company, err := h.supabase.SelfRegisterCompany(ctx, ws, name, "", userID)
 	if err != nil {
 		return true, c.Send("❌ Could not register: " + err.Error())
 	}

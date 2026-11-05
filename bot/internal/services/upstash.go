@@ -132,45 +132,6 @@ func (c *UpstashClient) DeleteCache(ctx context.Context, key string) error {
 	return c.client.Del(ctx, key).Err()
 }
 
-// ===================== SMS Queue =====================
-
-type SMSMessage struct {
-	To       string `json:"to"`
-	Content  string `json:"content"`
-	Campaign string `json:"campaign_id,omitempty"`
-	Retries  int    `json:"retries"`
-}
-
-const smsQueueKey = "queue:sms"
-
-func (c *UpstashClient) EnqueueSMS(ctx context.Context, msg *SMSMessage) error {
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-	return c.client.LPush(ctx, smsQueueKey, data).Err()
-}
-
-func (c *UpstashClient) DequeueSMS(ctx context.Context) (*SMSMessage, error) {
-	data, err := c.client.RPop(ctx, smsQueueKey).Bytes()
-	if err == redis.Nil {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	var msg SMSMessage
-	if err := json.Unmarshal(data, &msg); err != nil {
-		return nil, err
-	}
-	return &msg, nil
-}
-
-func (c *UpstashClient) QueueLength(ctx context.Context) (int64, error) {
-	return c.client.LLen(ctx, smsQueueKey).Result()
-}
-
 // ===================== Webhook Tracking =====================
 
 func (c *UpstashClient) SetWebhookPending(ctx context.Context, updateID int, timeout time.Duration) error {
@@ -187,4 +148,50 @@ func (c *UpstashClient) IsWebhookProcessed(ctx context.Context, updateID int) (b
 func (c *UpstashClient) MarkWebhookProcessed(ctx context.Context, updateID int) error {
 	key := fmt.Sprintf("webhook:%d", updateID)
 	return c.client.Del(ctx, key).Err()
+}
+
+// ===================== Active entity context =====================
+
+// ActiveContext remembers which organisation or product the operator was last
+// looking at.
+//
+// It is deliberately separate from the FSM: the FSM drives multi-step text flows
+// and a stale flow state must not make a bare photo upload ambiguous.
+// A short TTL matches the FSM's, and clearing it on a flow change is not needed
+// because it is only ever read by an upload.
+
+// activeTTL is shorter than the FSM's 30 minutes: the context only needs to
+// survive the seconds between opening a product and attaching its photo.
+const activeTTL = 15 * time.Minute
+
+// GetActiveContext returns the last-viewed entity, or nil when there is none.
+func (c *UpstashClient) GetActiveContext(ctx context.Context, userID int64) (map[string]string, error) {
+	key := fmt.Sprintf("active:%d", userID)
+	data, err := c.client.Get(ctx, key).Bytes()
+	if err == redis.Nil {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]string
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SetActiveContext records the last-viewed entity.
+func (c *UpstashClient) SetActiveContext(ctx context.Context, userID int64, data map[string]string) error {
+	key := fmt.Sprintf("active:%d", userID)
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	return c.client.Set(ctx, key, encoded, activeTTL).Err()
+}
+
+// ClearActiveContext forgets the last-viewed entity.
+func (c *UpstashClient) ClearActiveContext(ctx context.Context, userID int64) error {
+	return c.client.Del(ctx, fmt.Sprintf("active:%d", userID)).Err()
 }

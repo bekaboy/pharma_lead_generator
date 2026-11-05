@@ -27,7 +27,7 @@ func TestSendSMSUsesCorrectPathAndHeader(t *testing.T) {
 	defer srv.Close()
 
 	c := NewHTTPSMSClient(srv.URL, "secret-key", "+251700000001")
-	res, err := c.SendSMS(context.Background(), "+251700000000", "hello")
+	res, err := c.SendSMS(context.Background(), "+251700000000", "hello", "cm:test:1")
 	if err != nil {
 		t.Fatalf("SendSMS: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestSendSMSRequiresFrom(t *testing.T) {
 	defer srv.Close()
 
 	c := NewHTTPSMSClient(srv.URL, "k", "")
-	if _, err := c.SendSMS(context.Background(), "+251700000000", "hi"); err == nil {
+	if _, err := c.SendSMS(context.Background(), "+251700000000", "hi", ""); err == nil {
 		t.Fatal("expected an error when HTTPSMS_FROM is unset")
 	}
 	if called {
@@ -79,7 +79,7 @@ func TestSendSMSRejectsOversizedContent(t *testing.T) {
 
 	c := NewHTTPSMSClient(srv.URL, "k", "+251700000001")
 	long := strings.Repeat("a", 2049)
-	if _, err := c.SendSMS(context.Background(), "+251700000000", long); err == nil {
+	if _, err := c.SendSMS(context.Background(), "+251700000000", long, ""); err == nil {
 		t.Fatal("expected an error for oversized content")
 	}
 	if called {
@@ -125,7 +125,7 @@ func TestSendSMSReportsAPIErrors(t *testing.T) {
 	defer srv.Close()
 
 	c := NewHTTPSMSClient(srv.URL, "bad", "+251700000001")
-	_, err := c.SendSMS(context.Background(), "+251700000000", "hi")
+	_, err := c.SendSMS(context.Background(), "+251700000000", "hi", "")
 	if err == nil {
 		t.Fatal("expected an error for 401")
 	}
