@@ -2,7 +2,6 @@ package repositories
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -343,20 +342,39 @@ func (repository *gormPhoneNotificationRepository) Schedule(
 			return stacktrace.NewError("phone [%s] does not exist while scheduling notification", notification.PhoneID)
 		}
 
-		// Anchor the rate limit on notifications that are due at or before this
-		// notification's own time. Reading the newest row unconditionally used
-		// to let a message scheduled for a future date push every immediate
-		// message behind it, which stalled the phone for hours.
+		// Anchor the rate limit on the tail of the immediate queue: the latest
+		// notification for a message that has no exact send time. Immediate
+		// notifications are allowed to be slightly in the future -- that is the
+		// whole point of spacing them out -- so they must participate in the
+		// anchor even though they are not due yet.
+		//
+		// Exact-time notifications are excluded. They can be days away, and
+		// letting one of those anchor the queue pushed every immediate message
+		// behind it, which stalled the phone for hours (a05b823). Filtering by
+		// "due at or before now" instead fixed that stall but broke the rate
+		// limit: every concurrent submitter anchored on the same past row and
+		// received the same slot. On 2026-11-06 that delivered 750 notifications
+		// in four minutes to a phone configured for 60/min, so the handset
+		// queued far more messages than it could send before they expired.
 		desiredAt := repository.resolveScheduledAt(schedule, now)
 
-		lastNotification := new(entities.PhoneNotification)
+		var tail struct {
+			ScheduledAt *time.Time
+		}
 		err := tx.WithContext(ctx).
-			Where("phone_id = ? AND status <> ?", notification.PhoneID, entities.PhoneNotificationStatusCancelled).
-			Where("scheduled_at <= ?", desiredAt).
-			Order("scheduled_at desc").
-			First(lastNotification).
+			Table("phone_notifications AS pn").
+			Select("pn.scheduled_at").
+			// message_id is text in databases created before the entity was
+			// switched to uuid, so cast it rather than comparing uuid = text.
+			Joins("LEFT JOIN messages AS m ON m.id = pn.message_id::uuid").
+			Where("pn.phone_id = ?", notification.PhoneID).
+			Where("pn.status <> ?", entities.PhoneNotificationStatusCancelled).
+			Where("m.id IS NULL OR m.scheduled_send_time IS NULL").
+			Order("pn.scheduled_at DESC").
+			Limit(1).
+			Scan(&tail).
 			Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		if err != nil {
 			return stacktrace.Propagate(
 				err,
 				"cannot fetch last notification with phone ID [%s]",
@@ -364,10 +382,7 @@ func (repository *gormPhoneNotificationRepository) Schedule(
 			)
 		}
 
-		var lastScheduledAt *time.Time
-		if err == nil {
-			lastScheduledAt = &lastNotification.ScheduledAt
-		}
+		lastScheduledAt := tail.ScheduledAt
 
 		notification.ScheduledAt = repository.resolveScheduledAt(
 			schedule,
