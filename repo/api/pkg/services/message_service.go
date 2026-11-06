@@ -1216,6 +1216,21 @@ func (service *MessageService) CheckExpired(ctx context.Context, params MessageC
 		return nil
 	}
 
+	// A message that expires without its phone ever asking for it is not a
+	// delivery problem: the handset never collected it. On 2026-11-06 this is
+	// exactly what happened to 750 bulk messages -- the API answered every
+	// pickup with HTTP 422 ("message_id must contain valid UUID") because the
+	// ids were version 5, so nothing was ever sent and nothing looked broken.
+	// Logged once, on the final attempt, where no further notification will go
+	// out, with the endpoint an operator needs to inspect.
+	if message.LastAttemptedAt == nil && message.SendAttemptCount > 0 && message.SendAttemptCount >= message.MaxSendAttempts {
+		ctxLogger.Warn(stacktrace.NewError(fmt.Sprintf(
+			"message [%s] for user [%s] expired after [%d] notification(s) without ever being fetched by a phone; "+
+				"the handset never collected it, so check the API response to GET /v1/messages/outstanding for this id",
+			message.ID, message.UserID, message.SendAttemptCount,
+		)))
+	}
+
 	event, err := service.createMessageSendExpiredEvent(params.Source, events.MessageSendExpiredPayload{
 		MessageID:        message.ID,
 		Owner:            message.Owner,

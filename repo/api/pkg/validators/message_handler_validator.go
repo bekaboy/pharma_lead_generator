@@ -243,7 +243,7 @@ func (validator MessageHandlerValidator) ValidateMessageOutstanding(_ context.Co
 		Rules: govalidator.MapData{
 			"message_id": []string{
 				"required",
-				"uuid",
+				uuidAnyRule,
 			},
 		},
 	})
@@ -363,7 +363,7 @@ func (validator MessageHandlerValidator) ValidateMessageEvent(_ context.Context,
 			},
 			"messageID": []string{
 				"required",
-				"uuid",
+				uuidAnyRule,
 			},
 		},
 	})

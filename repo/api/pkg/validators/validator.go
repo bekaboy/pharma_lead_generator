@@ -173,7 +173,7 @@ func (validator *validator) ValidateUUID(ID string, name string) url.Values {
 		Rules: govalidator.MapData{
 			name: []string{
 				"required",
-				"uuid",
+				uuidAnyRule,
 			},
 		},
 	})
