@@ -219,6 +219,22 @@ func (h *AdminHandler) handleOrgCommand(c tb.Context) error {
 			"An id is the 12-character code shown in listings.")
 	}
 
+	// Reserved subcommands come before the company lookup: "new", "find" and
+	// "setup" are not organisation references. Rewriting the message lets the
+	// sub-handlers keep their existing args(c) parsing instead of each growing
+	// a second argument convention.
+	if sub := orgSubcommand(a); sub != "" {
+		rewriteCommandArgs(c, "/org", a[1:])
+		switch sub {
+		case "new":
+			return h.handleOrgNewCommand(c)
+		case "find":
+			return h.handleOrgFind(c)
+		case "setup":
+			return h.handleOrgSetupCommand(c)
+		}
+	}
+
 	ctx := context.Background()
 	comp, err := h.supabase.ResolveCompany(ctx, h.workspaceID(c), a[0])
 	if errors.Is(err, services.ErrNotFound) {
@@ -392,6 +408,41 @@ func (h *AdminHandler) handleOrgNewCommand(c tb.Context) error {
 	}
 
 	return h.startCompanySetup(c, comp.ID)
+}
+
+// orgSubcommand reports whether the first argument is a reserved /org
+// subcommand. Short ids are 12 hex characters, so no organisation reference can
+// shadow these words.
+func orgSubcommand(a []string) string {
+	if len(a) == 0 {
+		return ""
+	}
+	switch strings.ToLower(a[0]) {
+	case "new", "find", "setup":
+		return strings.ToLower(a[0])
+	}
+	return ""
+}
+
+// rewriteCommandArgs replaces the message text with "<root> <args>" so a
+// sub-handler's args(c) sees the arguments it was written for.
+func rewriteCommandArgs(c tb.Context, root string, rest []string) {
+	if len(rest) == 0 {
+		c.Message().Text = root
+		return
+	}
+	c.Message().Text = root + " " + strings.Join(rest, " ")
+}
+
+// normalizeOrgAlias converts the help-documented "/org/<sub> <args>" spelling
+// into "/org <sub> <args>". Telegram's command token cannot contain a second
+// slash and telebot only matches \w+, so the alias would otherwise arrive as
+// free text and be ignored.
+func normalizeOrgAlias(text string) (string, bool) {
+	if !strings.HasPrefix(text, "/org/") {
+		return "", false
+	}
+	return "/org " + strings.TrimPrefix(text, "/org/"), true
 }
 
 func (h *AdminHandler) handleLicenses(c tb.Context) error {

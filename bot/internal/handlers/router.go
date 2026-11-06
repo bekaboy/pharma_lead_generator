@@ -28,6 +28,14 @@ func (r *TextRouter) Register() {
 
 func (r *TextRouter) Handle(c tb.Context) error {
 	if r.admin != nil {
+		// "/org/setup acme" is documented in /help, but Telegram's command
+		// token stops at the first slash and telebot matches \w+ only, so the
+		// message arrives here as free text. Rewrite it to the canonical
+		// spelling and hand it to the same dispatcher as "/org setup acme".
+		if normalized, ok := normalizeOrgAlias(c.Text()); ok {
+			c.Message().Text = normalized
+			return r.admin.handleOrgCommand(c)
+		}
 		if handled, err := r.admin.handleMenuText(c); handled {
 			return err
 		}
