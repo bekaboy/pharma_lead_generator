@@ -48,6 +48,7 @@ func main() {
 	defer cancel()
 	go container.NotificationWorker().Run(ctx)
 	go container.BulkCSVWorker().Run(ctx)
+	go container.BulkCSVSupervisor().Run(ctx)
 
 	container.Logger().Info(container.App().Listen(fmt.Sprintf("%s:%s", os.Getenv("APP_HOST"), os.Getenv("APP_PORT"))).Error())
 }

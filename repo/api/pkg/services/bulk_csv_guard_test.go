@@ -47,7 +47,7 @@ func (stub *guardRepositoryStub) RecipientOwners(_ context.Context, _ entities.U
 
 func newGuardTestService(repository repositories.BulkCSVRepository) *BulkCSVService {
 	logger := &noopLogger{}
-	return NewBulkCSVService(logger, telemetry.NewOtelLogger("test", logger), repository, nil, nil, nil, nil)
+	return NewBulkCSVService(logger, telemetry.NewOtelLogger("test", logger), repository, nil, nil, nil, nil, nil)
 }
 
 func TestGuardLegacyRecipients_SkipsOptOutsAndReportsClaims(t *testing.T) {

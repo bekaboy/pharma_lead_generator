@@ -80,6 +80,12 @@ type MessageRepository interface {
 	// IndexPendingWithoutNotification returns messages awaiting pickup that have no notification.
 	IndexPendingWithoutNotification(ctx context.Context, createdBefore time.Time, limit int) ([]*entities.Message, error)
 
+	// ClearExpiry disarms the expiry timer for a set of in-flight messages.
+	ClearExpiry(ctx context.Context, userID entities.UserID, messageIDs []uuid.UUID) (int64, error)
+
+	// SetExpiry re-arms the expiry timer for a set of in-flight messages.
+	SetExpiry(ctx context.Context, userID entities.UserID, messageIDs []uuid.UUID, expiresAt time.Time) (int64, error)
+
 	// GetWorkspaceStats returns aggregated statistics for a workspace.
 	GetWorkspaceStats(ctx context.Context, userID entities.UserID) (*WorkspaceStats, error)
 

@@ -141,10 +141,17 @@ func (repository *gormPhoneNotificationRepository) ClaimDue(
 	notifications := make([]entities.PhoneNotification, 0)
 	query := `
 		WITH due AS (
-			SELECT id
-			FROM phone_notifications
-			WHERE status = ? AND scheduled_at <= ?
-			ORDER BY scheduled_at ASC
+			SELECT pn.id
+			FROM phone_notifications pn
+			WHERE pn.status = ? AND pn.scheduled_at <= ?
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM bulk_csv_send_recipients r
+				JOIN bulk_csv_sends s ON s.id = r.send_id
+				WHERE r.message_id = pn.message_id::uuid
+				  AND s.status = ?
+			  )
+			ORDER BY pn.scheduled_at ASC
 			LIMIT ?
 			FOR UPDATE SKIP LOCKED
 		)
@@ -162,6 +169,7 @@ func (repository *gormPhoneNotificationRepository) ClaimDue(
 		query,
 		entities.PhoneNotificationStatusPending,
 		now,
+		entities.BulkCSVSendStatusPaused,
 		limit,
 		entities.PhoneNotificationStatusProcessing,
 		now,

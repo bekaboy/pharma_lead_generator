@@ -106,6 +106,8 @@ func (h *CallbackHandler) routeFor(data string) (callbackRoute, bool) {
 		return callbackRoute{handler: h.admin.handleLeadCallback}, true
 	case strings.HasPrefix(data, "imp:"):
 		return callbackRoute{admin: true, handler: h.admin.handleImportCallback}, true
+	case strings.HasPrefix(data, "bulkresume:"):
+		return callbackRoute{admin: true, handler: h.admin.handleBulkResumeCallback}, true
 
 	// The admin funnel: the dashboard menu, the onboarding stages, the import
 	// templates, and the product builder's own buttons. All operator-only.

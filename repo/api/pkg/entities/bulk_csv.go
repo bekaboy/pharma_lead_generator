@@ -29,6 +29,10 @@ type BulkCSVFile struct {
 	DeletedAt        gorm.DeletedAt `json:"-" gorm:"index"`
 
 	Rows []BulkCSVRow `json:"rows,omitempty" gorm:"foreignKey:FileID;constraint:OnDelete:CASCADE"`
+
+	// ActiveSend is populated by the API for the file library. It is the current
+	// queued, sending or paused send for this file, if any. It is never persisted.
+	ActiveSend *BulkCSVSend `json:"active_send,omitempty" gorm:"-"`
 }
 
 // BulkCSVRow is one recipient row in a saved CSV file.
@@ -110,6 +114,16 @@ type BulkCSVSend struct {
 	Snapshot       []BulkCSVSnapshotRow `json:"snapshot" gorm:"type:jsonb;serializer:json"`
 	CreatedAt      time.Time            `json:"created_at"`
 	CompletedAt    *time.Time           `json:"completed_at,omitempty"`
+
+	// Pause/resume metadata. PauseReason is one of manual, stalled or failures.
+	PauseReason         string     `json:"pause_reason,omitempty"`
+	PausedAt            *time.Time `json:"paused_at,omitempty"`
+	LastProgressAt      *time.Time `json:"last_progress_at,omitempty"`
+	PausedNotifiedAt    *time.Time `json:"paused_notified_at,omitempty"`
+	ConsecutiveFailures int        `json:"consecutive_failures"`
+	// Remaining is the number of recipients that have not been sent yet:
+	// queued + submitting + scheduled + sending + failed + expired.
+	Remaining int `json:"remaining"`
 }
 
 // BulkCSVSendRecipient is one recipient in an asynchronous bulk CSV send.
@@ -161,11 +175,13 @@ const (
 	BulkCSVStatusDraft    = "draft"
 	BulkCSVStatusReady    = "ready"
 	BulkCSVStatusSending  = "sending"
+	BulkCSVStatusPaused   = "paused"
 	BulkCSVStatusSent     = "sent"
 	BulkCSVStatusArchived = "archived"
 
 	BulkCSVSendStatusQueued    = "queued"
 	BulkCSVSendStatusSending   = "sending"
+	BulkCSVSendStatusPaused    = "paused"
 	BulkCSVSendStatusCompleted = "completed"
 	BulkCSVSendStatusPartial   = "partial"
 	BulkCSVSendStatusFailed    = "failed"

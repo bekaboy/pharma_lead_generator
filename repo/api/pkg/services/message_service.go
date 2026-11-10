@@ -700,6 +700,38 @@ func (service *MessageService) RetryMessage(ctx context.Context, userID entities
 
 // RequeueMessage dispatches the message.api.sent event for an existing message.
 // It is used by the recovery worker when a message has no notification at all.
+// HoldBulkExpiry disarms the expiry retry for messages belonging to a paused
+// bulk CSV send. They stay in their current state until the send is resumed.
+func (service *MessageService) HoldBulkExpiry(ctx context.Context, userID entities.UserID, messageIDs []uuid.UUID) error {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	if _, err := service.repository.ClearExpiry(ctx, userID, messageIDs); err != nil {
+		msg := fmt.Sprintf("cannot hold expiry for [%d] bulk messages of user [%s]", len(messageIDs), userID)
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	return nil
+}
+
+// ReleaseBulkExpiry re-arms the expiry retry for messages belonging to a
+// resumed bulk CSV send.
+func (service *MessageService) ReleaseBulkExpiry(ctx context.Context, userID entities.UserID, messageIDs []uuid.UUID, expiresAt time.Time) error {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	if _, err := service.repository.SetExpiry(ctx, userID, messageIDs, expiresAt); err != nil {
+		msg := fmt.Sprintf("cannot release expiry for [%d] bulk messages of user [%s]", len(messageIDs), userID)
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	}
+	return nil
+}
+
 func (service *MessageService) RequeueMessage(ctx context.Context, message *entities.Message, source string) error {
 	ctx, span := service.tracer.Start(ctx)
 	defer span.End()

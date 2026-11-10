@@ -485,3 +485,30 @@ func (c *SupabaseClient) BulkInsertBuyers(ctx context.Context, companyID string,
 	}
 	return tx.Commit(ctx)
 }
+
+// ResolveWorkspaceAdmin returns the HTTPSMS user ID and API key for the
+// Telegram admin, if they have an active admin role in a workspace.
+func (c *SupabaseClient) ResolveWorkspaceAdmin(ctx context.Context, telegramID int64) (userID string, apiKey string, ok bool, err error) {
+	ctx = c.WithCompany(ctx, "public")
+	var result struct {
+		HTTPSMSUserID string `db:"httpsms_user_id"`
+		APIKey        string `db:"api_key"`
+	}
+	err = c.pool.QueryRow(ctx, `
+		SELECT w.httpsms_user_id, u.api_key
+		FROM staff s
+		JOIN workspaces w ON w.id = s.workspace_id
+		JOIN users u ON u.id = w.httpsms_user_id
+		WHERE s.telegram_id = $1
+		  AND s.active = true
+		  AND s.role = 'admin'
+		LIMIT 1
+	`, telegramID).Scan(&result.HTTPSMSUserID, &result.APIKey)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", false, nil
+		}
+		return "", "", false, err
+	}
+	return result.HTTPSMSUserID, result.APIKey, true, nil
+}

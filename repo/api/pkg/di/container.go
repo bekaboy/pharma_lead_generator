@@ -1285,6 +1285,13 @@ func (container *Container) BulkCSVMetrics() (metrics *services.BulkCSVMetrics) 
 	return container.bulkCSVMetrics
 }
 
+// BulkCSVNotifier creates the Telegram pause notifier, or nil when
+// TELEGRAM_BOT_TOKEN is not configured.
+func (container *Container) BulkCSVNotifier() *services.BulkCSVNotifier {
+	container.logger.Debug(fmt.Sprintf("creating %T", &services.BulkCSVNotifier{}))
+	return services.NewBulkCSVNotifier(container.Logger(), container.Tracer(), container.DB())
+}
+
 // BulkCSVService creates a new instance of services.BulkCSVService
 func (container *Container) BulkCSVService() (service *services.BulkCSVService) {
 	container.logger.Debug(fmt.Sprintf("creating %T", service))
@@ -1296,6 +1303,18 @@ func (container *Container) BulkCSVService() (service *services.BulkCSVService) 
 		container.UserService(),
 		container.MessageService(),
 		container.BulkCSVMetrics(),
+		container.BulkCSVNotifier(),
+	)
+}
+
+// BulkCSVSupervisor creates the watchdog that pauses stalled bulk sends.
+func (container *Container) BulkCSVSupervisor() *services.BulkCSVSupervisor {
+	container.logger.Debug(fmt.Sprintf("creating %T", &services.BulkCSVSupervisor{}))
+	return services.NewBulkCSVSupervisor(
+		container.Logger(),
+		container.Tracer(),
+		container.BulkCSVRepository(),
+		container.BulkCSVService(),
 	)
 }
 

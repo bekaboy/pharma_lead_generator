@@ -61,6 +61,8 @@ func (h *BulkCSVHandler) RegisterRoutes(router fiber.Router, middlewares ...fibe
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-files/:fileID/sends", middlewares, h.IndexSends)
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-sends/:sendID", middlewares, h.GetSend)
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-sends/:sendID/recipients", middlewares, h.IndexRecipients)
+	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/pause", middlewares, h.Pause)
+	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/resume", middlewares, h.Resume)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/recipients/:recipientID/retry", middlewares, h.RetryRecipient)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/retry-failed", middlewares, h.RetryFailedRecipients)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/recipients/:recipientID/cancel", middlewares, h.CancelRecipient)
@@ -414,6 +416,9 @@ func (h *BulkCSVHandler) Send(c fiber.Ctx) error {
 		Revision:       request.Revision,
 	})
 	if err != nil {
+		if stacktrace.GetCode(err) == repositories.ErrCodeConflict {
+			return h.responseConflict(c, "This file already has an active send. Resume or stop it before starting another.")
+		}
 		return h.handleServiceError(c, ctxLogger, err, "cannot send CSV file")
 	}
 	if len(validationErrors) > 0 {
@@ -521,7 +526,7 @@ func (h *BulkCSVHandler) RetryFailedRecipients(c fiber.Ctx) error {
 	result, err := h.service.RetryFailedRecipients(ctx, h.userIDFomContext(c), sendID)
 	if err != nil {
 		if stacktrace.GetCode(err) == repositories.ErrCodeConflict {
-			return h.responseConflict(c, "This batch is still sending. Wait for it to finish before retrying failed messages.")
+			return h.responseConflict(c, "This batch is still in progress or paused. Resume it or wait for it to finish before retrying failed messages.")
 		}
 		return h.handleServiceError(c, ctxLogger, err, "cannot retry failed send recipients")
 	}
@@ -571,6 +576,56 @@ func (h *BulkCSVHandler) CancelRecipient(c fiber.Ctx) error {
 		return h.handleServiceError(c, ctxLogger, err, "cannot cancel send recipient")
 	}
 	return h.responseOK(c, "recipient cancelled", recipient)
+}
+
+// Pause stops new submissions for one send attempt.
+func (h *BulkCSVHandler) Pause(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	sendID, err := uuid.Parse(c.Params("sendID"))
+	if err != nil {
+		return h.responseBadRequest(c, err)
+	}
+
+	// The API only accepts manual pauses from users. The supervisor pauses
+	// with stalled/failures reasons internally.
+	result, err := h.service.Pause(ctx, h.userIDFomContext(c), sendID, "manual")
+	if err != nil {
+		if stacktrace.GetCode(err) == repositories.ErrCodeConflict {
+			return h.responseConflict(c, "This send has already finished and cannot be stopped.")
+		}
+		return h.handleServiceError(c, ctxLogger, err, "cannot pause send")
+	}
+	return h.responseOK(c, fmt.Sprintf("send paused with %d recipients remaining", result.Remaining), fiber.Map{
+		"send":      result.Send,
+		"remaining": result.Remaining,
+		"paused":    result.Paused,
+	})
+}
+
+// Resume continues a paused send attempt.
+func (h *BulkCSVHandler) Resume(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	sendID, err := uuid.Parse(c.Params("sendID"))
+	if err != nil {
+		return h.responseBadRequest(c, err)
+	}
+
+	result, err := h.service.Resume(ctx, h.userIDFomContext(c), sendID)
+	if err != nil {
+		if stacktrace.GetCode(err) == repositories.ErrCodeConflict {
+			return h.responseConflict(c, "This send has already finished and cannot be resumed.")
+		}
+		return h.handleServiceError(c, ctxLogger, err, "cannot resume send")
+	}
+	return h.responseOK(c, fmt.Sprintf("send resumed with %d recipients remaining", result.Remaining), fiber.Map{
+		"send":      result.Send,
+		"remaining": result.Remaining,
+		"requeued":  result.Requeued,
+	})
 }
 
 // IndexOptOuts lists suppressed recipients.

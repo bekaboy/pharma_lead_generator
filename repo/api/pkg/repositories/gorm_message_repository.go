@@ -388,6 +388,12 @@ func (repository *gormMessageRepository) IndexPendingWithoutNotification(ctx con
 		}).
 		Where("m.created_at < ?", createdBefore).
 		Where("n.id IS NULL").
+		Where(`NOT EXISTS (
+			SELECT 1
+			FROM bulk_csv_send_recipients r
+			JOIN bulk_csv_sends s ON s.id = r.send_id
+			WHERE r.message_id = m.id AND s.status = ?
+		)`, entities.BulkCSVSendStatusPaused).
 		Order("m.created_at ASC").
 		Limit(limit).
 		Scan(&messages).Error
@@ -397,6 +403,60 @@ func (repository *gormMessageRepository) IndexPendingWithoutNotification(ctx con
 	}
 
 	return messages, nil
+}
+
+// ClearExpiry disarms the expiry timer for a set of in-flight messages.
+func (repository *gormMessageRepository) ClearExpiry(ctx context.Context, userID entities.UserID, messageIDs []uuid.UUID) (int64, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	if len(messageIDs) == 0 {
+		return 0, nil
+	}
+
+	result := repository.db.WithContext(ctx).
+		Model(&entities.Message{}).
+		Where("user_id = ? AND id IN ?", userID, messageIDs).
+		Where("status IN ?", []entities.MessageStatus{
+			entities.MessageStatusPending,
+			entities.MessageStatusScheduled,
+			entities.MessageStatusSending,
+		}).
+		Updates(map[string]interface{}{
+			"expires_at": nil,
+			"updated_at": time.Now().UTC(),
+		})
+	if result.Error != nil {
+		return 0, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, "cannot clear expiry for [%d] messages", len(messageIDs)))
+	}
+	return result.RowsAffected, nil
+}
+
+// SetExpiry re-arms the expiry timer for a set of in-flight messages.
+func (repository *gormMessageRepository) SetExpiry(ctx context.Context, userID entities.UserID, messageIDs []uuid.UUID, expiresAt time.Time) (int64, error) {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	if len(messageIDs) == 0 {
+		return 0, nil
+	}
+
+	result := repository.db.WithContext(ctx).
+		Model(&entities.Message{}).
+		Where("user_id = ? AND id IN ?", userID, messageIDs).
+		Where("status IN ?", []entities.MessageStatus{
+			entities.MessageStatusPending,
+			entities.MessageStatusScheduled,
+			entities.MessageStatusSending,
+		}).
+		Updates(map[string]interface{}{
+			"expires_at": expiresAt,
+			"updated_at": time.Now().UTC(),
+		})
+	if result.Error != nil {
+		return 0, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(result.Error, "cannot set expiry for [%d] messages", len(messageIDs)))
+	}
+	return result.RowsAffected, nil
 }
 
 // GetOutstanding fetches messages that still to be sent to the phone

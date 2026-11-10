@@ -53,6 +53,7 @@ type BulkCSVService struct {
 	userService    *UserService
 	messageService *MessageService
 	metrics        *BulkCSVMetrics
+	notifier       *BulkCSVNotifier
 }
 
 // NewBulkCSVService creates a new BulkCSVService.
@@ -64,6 +65,7 @@ func NewBulkCSVService(
 	userService *UserService,
 	messageService *MessageService,
 	metrics *BulkCSVMetrics,
+	notifier *BulkCSVNotifier,
 ) *BulkCSVService {
 	return &BulkCSVService{
 		logger:         logger.WithService(fmt.Sprintf("%T", &BulkCSVService{})),
@@ -73,6 +75,7 @@ func NewBulkCSVService(
 		userService:    userService,
 		messageService: messageService,
 		metrics:        metrics,
+		notifier:       notifier,
 	}
 }
 
@@ -327,7 +330,29 @@ func (s *BulkCSVService) Index(ctx context.Context, userID entities.UserID, limi
 	if err != nil {
 		return nil, 0, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot list CSV files"))
 	}
+	s.attachActiveSends(ctx, userID, files)
 	return files, total, nil
+}
+
+// attachActiveSends populates the transient active_send field on a file list.
+func (s *BulkCSVService) attachActiveSends(ctx context.Context, userID entities.UserID, files []entities.BulkCSVFile) {
+	if len(files) == 0 {
+		return
+	}
+	fileIDs := make([]uuid.UUID, 0, len(files))
+	for index := range files {
+		fileIDs = append(fileIDs, files[index].ID)
+	}
+	active, err := s.repository.ActiveSendsByFileIDs(ctx, userID, fileIDs)
+	if err != nil {
+		s.logger.Error(stacktrace.Propagate(err, "cannot load active sends for CSV files"))
+		return
+	}
+	for index := range files {
+		if send, ok := active[files[index].ID]; ok {
+			files[index].ActiveSend = send
+		}
+	}
 }
 
 // Load returns one saved CSV file.
@@ -988,6 +1013,20 @@ func (s *BulkCSVService) Send(ctx context.Context, userID entities.UserID, fileI
 		return nil, nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot check idempotency key"))
 	}
 
+	// One active send per file. This is what prevents the same CSV from being
+	// queued multiple times while a previous send is still running. The partial
+	// unique index ux_bulk_csv_sends_active_file is the race backstop.
+	active, err := s.repository.LoadActiveSendForFile(ctx, userID, fileID)
+	if err != nil {
+		return nil, nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot check active send for CSV file [%s]", fileID))
+	}
+	if active != nil {
+		return nil, nil, stacktrace.NewErrorWithCode(
+			repositories.ErrCodeConflict,
+			"CSV file [%s] already has an active send [%s]", fileID, active.ID,
+		)
+	}
+
 	file, err := s.repository.LoadFile(ctx, userID, fileID, true)
 	if err != nil {
 		return nil, nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot load CSV file [%s]", fileID))
@@ -1184,6 +1223,224 @@ func (s *BulkCSVService) RetryRecipient(ctx context.Context, userID entities.Use
 // RetryFailedRecipients requeues every failed or expired recipient of a bulk
 // send. Successful, queued and cancelled recipients are never touched, so a
 // retry never duplicates a delivery that already went out.
+// BulkCSVPauseResult is the outcome of pausing a send.
+type BulkCSVPauseResult struct {
+	Send      *entities.BulkCSVSend `json:"send"`
+	Remaining int                   `json:"remaining"`
+	Paused    bool                  `json:"paused"`
+}
+
+// BulkCSVResumeResult is the outcome of resuming a send.
+type BulkCSVResumeResult struct {
+	Send      *entities.BulkCSVSend `json:"send"`
+	Remaining int                   `json:"remaining"`
+	Requeued  int                   `json:"requeued"`
+}
+
+// Pause stops new submissions for a send. Messages already on the handset may
+// still be sent; the server cannot recall them.
+func (s *BulkCSVService) Pause(ctx context.Context, userID entities.UserID, sendID uuid.UUID, reason string) (*BulkCSVPauseResult, error) {
+	ctx, span, ctxLogger := s.tracer.StartWithLogger(ctx, s.logger)
+	defer span.End()
+
+	if strings.TrimSpace(reason) == "" {
+		reason = "manual"
+	}
+
+	send, err := s.repository.LoadSend(ctx, userID, sendID)
+	if err != nil {
+		return nil, err
+	}
+	switch send.Status {
+	case entities.BulkCSVSendStatusPaused:
+		// Idempotent. Also retries a notification that failed earlier, which is
+		// why the supervisor re-runs paused sends with no paused_notified_at.
+		s.notifyPaused(ctx, send, reason)
+		return &BulkCSVPauseResult{Send: send, Remaining: send.Remaining, Paused: true}, nil
+	case entities.BulkCSVSendStatusQueued, entities.BulkCSVSendStatusSending:
+	default:
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(
+			repositories.ErrCodeConflict,
+			"send [%s] has already finished and cannot be paused", sendID,
+		))
+	}
+
+	now := time.Now().UTC()
+	paused, err := s.repository.PauseSend(ctx, userID, sendID, reason, now)
+	if err != nil {
+		return nil, err
+	}
+	if paused == nil {
+		// Another worker moved the send while we were checking. Return the
+		// current state instead of failing the request.
+		current, loadErr := s.repository.LoadSend(ctx, userID, sendID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		return &BulkCSVPauseResult{
+			Send:      current,
+			Remaining: current.Remaining,
+			Paused:    current.Status == entities.BulkCSVSendStatusPaused,
+		}, nil
+	}
+
+	// Disarm expiry while paused. Without this the expiry worker would keep
+	// retrying the same messages and re-arming timers during the pause.
+	refs, err := s.repository.ListMessageRefs(ctx, sendID)
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot list in-flight messages for paused send [%s]", sendID))
+	} else if len(refs) > 0 {
+		messageIDs := make([]uuid.UUID, 0, len(refs))
+		for index := range refs {
+			messageIDs = append(messageIDs, refs[index].MessageID)
+		}
+		if err := s.messageService.HoldBulkExpiry(ctx, userID, messageIDs); err != nil {
+			ctxLogger.Error(stacktrace.Propagate(err, "cannot hold expiry for paused send [%s]", sendID))
+		}
+	}
+
+	updated, err := s.repository.RefreshSendCounts(ctx, sendID, now)
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot refresh paused send [%s]", sendID))
+	}
+
+	if err := s.repository.UpdateFileMeta(ctx, userID, updated.FileID, entities.BulkCSVStatusPaused, nil); err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot mark CSV file [%s] as paused", updated.FileID))
+	}
+
+	if updated.Remaining > 0 {
+		s.notifyPaused(ctx, updated, reason)
+	}
+
+	s.metrics.RecordSendPaused(ctx, reason)
+	return &BulkCSVPauseResult{Send: updated, Remaining: updated.Remaining, Paused: true}, nil
+}
+
+// notifyPaused sends the one-time Telegram pause notification. The repository
+// claim makes it safe to call from both the API and the supervisor.
+func (s *BulkCSVService) notifyPaused(ctx context.Context, send *entities.BulkCSVSend, reason string) {
+	_, span, ctxLogger := s.tracer.StartWithLogger(ctx, s.logger)
+	defer span.End()
+
+	if send == nil || s.notifier == nil || send.Remaining <= 0 {
+		return
+	}
+	if send.PausedNotifiedAt != nil {
+		return
+	}
+
+	now := time.Now().UTC()
+	claimed, err := s.repository.ClaimPauseNotification(ctx, send.ID, now)
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot claim pause notification for send [%s]", send.ID))
+		return
+	}
+	if !claimed {
+		return
+	}
+
+	fileName := ""
+	if file, fileErr := s.repository.LoadFile(ctx, send.UserID, send.FileID, false); fileErr == nil && file != nil {
+		fileName = file.Name
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = send.PauseReason
+	}
+	if notifyErr := s.notifier.NotifyPaused(ctx, send, fileName, reason); notifyErr != nil {
+		// Release the claim so a later supervisor pass can retry.
+		ctxLogger.Error(stacktrace.Propagate(notifyErr, "cannot notify admin about paused send [%s]", send.ID))
+		if clearErr := s.repository.ClearPauseNotification(ctx, send.ID); clearErr != nil {
+			ctxLogger.Error(stacktrace.Propagate(clearErr, "cannot clear failed pause notification for send [%s]", send.ID))
+		}
+	}
+}
+
+// Resume continues a paused send. Failed and expired recipients are re-queued
+// with a new message generation; sent and delivered recipients are never touched.
+func (s *BulkCSVService) Resume(ctx context.Context, userID entities.UserID, sendID uuid.UUID) (*BulkCSVResumeResult, error) {
+	ctx, span, ctxLogger := s.tracer.StartWithLogger(ctx, s.logger)
+	defer span.End()
+
+	send, err := s.repository.LoadSend(ctx, userID, sendID)
+	if err != nil {
+		return nil, err
+	}
+	switch send.Status {
+	case entities.BulkCSVSendStatusPaused:
+	case entities.BulkCSVSendStatusQueued, entities.BulkCSVSendStatusSending:
+		return &BulkCSVResumeResult{Send: send, Remaining: send.Remaining, Requeued: 0}, nil
+	default:
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(
+			repositories.ErrCodeConflict,
+			"send [%s] has already finished and cannot be resumed", sendID,
+		))
+	}
+
+	now := time.Now().UTC()
+	resumed, err := s.repository.ResumeSend(ctx, userID, sendID, now)
+	if err != nil {
+		return nil, err
+	}
+	if resumed == nil {
+		current, loadErr := s.repository.LoadSend(ctx, userID, sendID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		return &BulkCSVResumeResult{Send: current, Remaining: current.Remaining, Requeued: 0}, nil
+	}
+
+	requeued, err := s.repository.RetryFailedRecipients(ctx, userID, sendID, now)
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot requeue failed recipients while resuming send [%s]", sendID))
+	}
+	for range requeued {
+		s.metrics.RecordRecipientStatus(ctx, entities.BulkCSVRecipientStatusQueued)
+	}
+
+	// Re-arm expiry for the recipients that are still in flight. The expiry is
+	// based on the phone that owns each sender number.
+	refs, err := s.repository.ListMessageRefs(ctx, sendID)
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot list in-flight messages for resumed send [%s]", sendID))
+	} else {
+		bySender := make(map[string][]uuid.UUID)
+		for index := range refs {
+			bySender[refs[index].Sender] = append(bySender[refs[index].Sender], refs[index].MessageID)
+		}
+		for sender, messageIDs := range bySender {
+			expiry := time.Hour
+			if phone, phoneErr := s.phoneService.Load(ctx, userID, sender); phoneErr == nil && phone != nil {
+				expiry = phone.MessageExpirationDuration()
+			}
+			if err := s.messageService.ReleaseBulkExpiry(ctx, userID, messageIDs, now.Add(expiry)); err != nil {
+				ctxLogger.Error(stacktrace.Propagate(err, "cannot release expiry for resumed send [%s]", sendID))
+			}
+		}
+	}
+
+	// Move the notifications that were waiting behind the pause back to a
+	// staggered schedule, otherwise they would all become due at once.
+	if err := s.repository.RespacePendingNotifications(ctx, sendID, now); err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot respace notifications for resumed send [%s]", sendID))
+	}
+
+	updated, err := s.repository.RefreshSendCounts(ctx, sendID, now)
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot refresh resumed send [%s]", sendID))
+	}
+
+	if err := s.repository.UpdateFileMeta(ctx, userID, updated.FileID, entities.BulkCSVStatusSending, &now); err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot mark CSV file [%s] as sending after resume", updated.FileID))
+	}
+
+	s.metrics.RecordSendResumed(ctx)
+	return &BulkCSVResumeResult{
+		Send:      updated,
+		Remaining: updated.Remaining,
+		Requeued:  len(requeued),
+	}, nil
+}
+
 func (s *BulkCSVService) RetryFailedRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID) (*BulkCSVRetryFailedResult, error) {
 	ctx, span := s.tracer.Start(ctx)
 	defer span.End()
@@ -1191,6 +1448,12 @@ func (s *BulkCSVService) RetryFailedRecipients(ctx context.Context, userID entit
 	send, err := s.repository.LoadSend(ctx, userID, sendID)
 	if err != nil {
 		return nil, err
+	}
+	if send.Status == entities.BulkCSVSendStatusPaused {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(
+			repositories.ErrCodeConflict,
+			"send [%s] is paused; resume it instead of retrying individual failures", sendID,
+		))
 	}
 	if send.CompletedAt == nil {
 		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(
@@ -1303,6 +1566,17 @@ func (s *BulkCSVService) UpdateRecipientFromMessage(ctx context.Context, userID 
 		return nil
 	}
 	s.metrics.RecordRecipientStatus(ctx, status)
+
+	switch status {
+	case entities.BulkCSVRecipientStatusSent, entities.BulkCSVRecipientStatusDelivered:
+		if err := s.repository.MarkSendProgress(ctx, recipient.SendID, timestamp); err != nil {
+			s.logger.Error(stacktrace.Propagate(err, "cannot record delivery progress for send [%s]", recipient.SendID))
+		}
+	case entities.BulkCSVRecipientStatusFailed, entities.BulkCSVRecipientStatusExpired:
+		if err := s.repository.MarkSendFailure(ctx, recipient.SendID, timestamp); err != nil {
+			s.logger.Error(stacktrace.Propagate(err, "cannot record failure for send [%s]", recipient.SendID))
+		}
+	}
 
 	send, err := s.repository.RefreshSendCounts(ctx, recipient.SendID, timestamp)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 
 	"github.com/httpsms/telegram-bot/internal/authz"
@@ -45,6 +46,10 @@ type AdminHandler struct {
 	// Optional: without it the Customer contacts screen reports that the
 	// service is not configured.
 	bulkCSV *services.BulkCSVClient
+
+// bulkCSVClientLazy is the lazily-created client for the resume callback. It uses
+// the per-admin API key from ResolveWorkspaceAdmin for workspace isolation.
+bulkCSVClientLazy *services.BulkCSVClient
 }
 
 // WithBulkCSVClient attaches the contact-library API client without changing
@@ -569,4 +574,74 @@ func (h *AdminHandler) handleStaffRole(c tb.Context) error {
 	h.authz.Refresh(ctx)
 
 	return c.Send("✅ Role updated.")
+}
+
+// handleBulkResumeCallback handles the Telegram callback from the pause
+// notification. It resolves the admin's workspace and API key, then calls the
+// API to resume the bulk send.
+func (h *AdminHandler) handleBulkResumeCallback(c tb.Context, data string) error {
+	ctx := context.Background()
+
+	// Parse the send ID from the callback data: "bulkresume:<sendID>"
+	sendID := strings.TrimPrefix(data, "bulkresume:")
+	if sendID == "" {
+		return c.Respond(&tb.CallbackResponse{Text: "Invalid callback", ShowAlert: true})
+	}
+
+	// Resolve the admin's workspace and API key from their Telegram ID.
+	telegramID := c.Sender().ID
+	userID, apiKey, ok, err := h.supabase.ResolveWorkspaceAdmin(ctx, telegramID)
+	if err != nil {
+		log.Printf("resolve workspace admin for %d: %v", telegramID, err)
+		return c.Respond(&tb.CallbackResponse{Text: "Not authorized", ShowAlert: true})
+	}
+	if !ok {
+		return c.Respond(&tb.CallbackResponse{Text: "Not authorized", ShowAlert: true})
+	}
+
+	// The bulk CSV client is created with the API base URL from the environment.
+	// We need to pass the per-admin API key for workspace isolation.
+	client := h.bulkCSVClient()
+	if client == nil {
+		return c.Respond(&tb.CallbackResponse{Text: "Service unavailable", ShowAlert: true})
+	}
+
+	result, err := client.ResumeSendAs(ctx, apiKey, sendID)
+	if err != nil {
+		log.Printf("resume send %s for user %s: %v", sendID, userID, err)
+		apiErr := &services.BulkCSVAPIError{}
+		if errors.As(err, &apiErr) {
+			if apiErr.StatusCode == 404 {
+				return c.Respond(&tb.CallbackResponse{Text: "Not allowed", ShowAlert: true})
+			}
+			if apiErr.StatusCode == 409 {
+				return c.Respond(&tb.CallbackResponse{Text: apiErr.Message, ShowAlert: true})
+			}
+		}
+		return c.Respond(&tb.CallbackResponse{Text: "Failed to resume", ShowAlert: true})
+	}
+
+	remaining := result.Remaining
+	if remaining < 0 {
+		remaining = 0
+	}
+	return c.Respond(&tb.CallbackResponse{
+		Text:      fmt.Sprintf("Resumed — %d numbers remaining", remaining),
+		ShowAlert: true,
+	})
+}
+
+// bulkCSVClient returns the bulk CSV client if configured, or nil.
+func (h *AdminHandler) bulkCSVClient() *services.BulkCSVClient {
+	if h.bulkCSVClientLazy == nil {
+		baseURL := strings.TrimSpace(os.Getenv("BULK_CSV_API_URL"))
+		if baseURL == "" {
+			return nil
+		}
+		// The default API key is only used for the /summary and /list endpoints.
+		// ResumeSendAs uses the per-admin key from ResolveWorkspaceAdmin.
+		apiKey := strings.TrimSpace(os.Getenv("BULK_CSV_API_KEY"))
+		h.bulkCSVClientLazy = services.NewBulkCSVClient(baseURL, apiKey)
+	}
+	return h.bulkCSVClientLazy
 }

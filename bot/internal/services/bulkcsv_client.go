@@ -118,6 +118,35 @@ type BulkCSVList struct {
 	Total int64         `json:"total"`
 }
 
+type BulkCSVSend struct {
+	ID               string     `json:"id"`
+	FileID           string     `json:"file_id"`
+	UserID           string     `json:"user_id"`
+	Status           string     `json:"status"`
+	PauseReason      string     `json:"pause_reason,omitempty"`
+	PausedAt         *time.Time `json:"paused_at,omitempty"`
+	LastProgressAt   *time.Time `json:"last_progress_at,omitempty"`
+	PausedNotifiedAt *time.Time `json:"paused_notified_at,omitempty"`
+	ConsecutiveFailures int     `json:"consecutive_failures"`
+	Remaining        int        `json:"remaining"`
+	Queued           int        `json:"queued"`
+	Scheduled        int        `json:"scheduled"`
+	Failed           int        `json:"failed"`
+	Sent             int        `json:"sent"`
+	Delivered        int        `json:"delivered"`
+	Expired          int        `json:"expired"`
+	Cancelled        int        `json:"cancelled"`
+	Total            int        `json:"total"`
+	CreatedAt        time.Time  `json:"created_at"`
+	CompletedAt      *time.Time `json:"completed_at,omitempty"`
+}
+
+type BulkCSVResumeResult struct {
+	Send      *BulkCSVSend `json:"send"`
+	Remaining int          `json:"remaining"`
+	Requeued  int          `json:"requeued"`
+}
+
 // BulkCSVClient talks to the saved CSV library API.
 type BulkCSVClient struct {
 	baseURL string
@@ -231,6 +260,10 @@ func (c *BulkCSVClient) Import(ctx context.Context, filename, name, sender, cont
 }
 
 func (c *BulkCSVClient) doJSON(ctx context.Context, client *http.Client, method, path string, payload any, out any) error {
+	return c.doJSONWithKey(ctx, client, method, path, payload, out, c.apiKey)
+}
+
+func (c *BulkCSVClient) doJSONWithKey(ctx context.Context, client *http.Client, method, path string, payload any, out any, apiKey string) error {
 	var body io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
@@ -239,7 +272,7 @@ func (c *BulkCSVClient) doJSON(ctx context.Context, client *http.Client, method,
 		}
 		body = bytes.NewReader(data)
 	}
-	req, err := c.request(ctx, method, path, body)
+	req, err := c.requestWithKey(ctx, method, path, body, apiKey)
 	if err != nil {
 		return err
 	}
@@ -249,7 +282,22 @@ func (c *BulkCSVClient) doJSON(ctx context.Context, client *http.Client, method,
 	return c.do(req, client, out)
 }
 
+// ResumeSendAs resumes a paused bulk send using the provided API key instead
+// of the client's default key. This enforces workspace isolation.
+func (c *BulkCSVClient) ResumeSendAs(ctx context.Context, apiKey, sendID string) (*BulkCSVResumeResult, error) {
+	var out BulkCSVResumeResult
+	path := "/v1/bulk-csv-sends/" + sendID + "/resume"
+	if err := c.doJSONWithKey(ctx, c.client, http.MethodPost, path, nil, &out, apiKey); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (c *BulkCSVClient) request(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	return c.requestWithKey(ctx, method, path, body, c.apiKey)
+}
+
+func (c *BulkCSVClient) requestWithKey(ctx context.Context, method, path string, body io.Reader, apiKey string) (*http.Request, error) {
 	if c == nil || c.baseURL == "" {
 		return nil, fmt.Errorf("contacts service is not configured")
 	}
@@ -257,7 +305,7 @@ func (c *BulkCSVClient) request(ctx context.Context, method, path string, body i
 	if err != nil {
 		return nil, fmt.Errorf("build contacts request: %w", err)
 	}
-	req.Header.Set("x-api-key", c.apiKey)
+	req.Header.Set("x-api-key", strings.TrimSpace(apiKey))
 	req.Header.Set("Accept", "application/json")
 	return req, nil
 }

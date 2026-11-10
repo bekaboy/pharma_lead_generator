@@ -22,6 +22,8 @@ type BulkCSVMetrics struct {
 	workerSubmissions        otelMetric.Int64Counter
 	workerSubmissionDuration otelMetric.Float64Histogram
 	notificationOutcomes     otelMetric.Int64Counter
+	pauses                   otelMetric.Int64Counter
+	resumes                  otelMetric.Int64Counter
 }
 
 // NewBulkCSVMetrics creates the bulk send instrument set.
@@ -73,6 +75,16 @@ func NewBulkCSVMetrics(projectID string) *BulkCSVMetrics {
 		otelMetric.WithUnit("{notification}"),
 		otelMetric.WithDescription("Number of notification worker outcomes"),
 	)
+	pauses, _ := meter.Int64Counter(
+		"httpsms.bulk.send.paused",
+		otelMetric.WithUnit("{send}"),
+		otelMetric.WithDescription("Number of bulk sends paused by reason"),
+	)
+	resumes, _ := meter.Int64Counter(
+		"httpsms.bulk.send.resumed",
+		otelMetric.WithUnit("{send}"),
+		otelMetric.WithDescription("Number of bulk sends resumed"),
+	)
 
 	return &BulkCSVMetrics{
 		sendCreated:              sendCreated,
@@ -84,6 +96,8 @@ func NewBulkCSVMetrics(projectID string) *BulkCSVMetrics {
 		workerSubmissions:        workerSubmissions,
 		workerSubmissionDuration: workerSubmissionDuration,
 		notificationOutcomes:     notificationOutcomes,
+		pauses:                   pauses,
+		resumes:                  resumes,
 	}
 }
 
@@ -147,4 +161,20 @@ func (metrics *BulkCSVMetrics) RecordNotificationOutcome(ctx context.Context, ou
 		return
 	}
 	metrics.notificationOutcomes.Add(ctx, int64(count), otelMetric.WithAttributes(attribute.String("outcome", outcome)))
+}
+
+// RecordSendPaused records a paused bulk send.
+func (metrics *BulkCSVMetrics) RecordSendPaused(ctx context.Context, reason string) {
+	if metrics == nil || metrics.pauses == nil {
+		return
+	}
+	metrics.pauses.Add(ctx, 1, otelMetric.WithAttributes(attribute.String("reason", reason)))
+}
+
+// RecordSendResumed records a resumed bulk send.
+func (metrics *BulkCSVMetrics) RecordSendResumed(ctx context.Context) {
+	if metrics == nil || metrics.resumes == nil {
+		return
+	}
+	metrics.resumes.Add(ctx, 1)
 }

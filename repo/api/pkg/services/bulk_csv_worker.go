@@ -201,6 +201,9 @@ func (worker *BulkCSVWorker) markFailed(ctx context.Context, recipient *entities
 	if _, err := worker.repository.MarkRecipientFailed(ctx, recipient.ID, worker.workerID, reason, time.Now().UTC()); err != nil {
 		ctxLogger.Error(err)
 	}
+	if err := worker.repository.MarkSendFailure(ctx, recipient.SendID, time.Now().UTC()); err != nil {
+		ctxLogger.Error(err)
+	}
 }
 
 func (worker *BulkCSVWorker) finalizeSend(ctx context.Context, sendID uuid.UUID, timestamp time.Time) {
@@ -210,6 +213,13 @@ func (worker *BulkCSVWorker) finalizeSend(ctx context.Context, sendID uuid.UUID,
 	send, err := worker.repository.RefreshSendCounts(ctx, sendID, timestamp)
 	if err != nil {
 		ctxLogger.Error(err)
+		return
+	}
+
+	if send.Status == entities.BulkCSVSendStatusPaused {
+		if err = worker.repository.UpdateFileMeta(ctx, send.UserID, send.FileID, entities.BulkCSVStatusPaused, nil); err != nil {
+			ctxLogger.Error(err)
+		}
 		return
 	}
 
