@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
@@ -14,7 +17,13 @@ import (
 )
 
 const (
-	notificationWorkerBatchSize   = 50
+	notificationWorkerBatchSize    = 20
+	notificationWorkerMaxBatchSize = 50
+	// notificationWorkerBulkInFlight is the number of bulk messages a phone may
+	// have pushed but not yet sent. Slots are released as each message finishes.
+	notificationWorkerBulkInFlight = 20
+	notificationWorkerMaxInFlight  = 500
+
 	notificationWorkerInterval    = 5 * time.Second
 	notificationWorkerStaleAfter  = 2 * time.Minute
 	notificationWorkerMaxAttempts = 5
@@ -31,6 +40,7 @@ type NotificationWorker struct {
 	messageService         *MessageService
 	metrics                *BulkCSVMetrics
 	batchSize              int
+	bulkInFlight           int
 	interval               time.Duration
 	staleAfter             time.Duration
 	workerID               string
@@ -46,6 +56,8 @@ func NewNotificationWorker(
 	messageService *MessageService,
 	metrics *BulkCSVMetrics,
 ) *NotificationWorker {
+	batchSize, bulkInFlight := notificationWorkerSettings()
+
 	return &NotificationWorker{
 		logger:                 logger.WithService(fmt.Sprintf("%T", &NotificationWorker{})),
 		tracer:                 tracer,
@@ -54,11 +66,45 @@ func NewNotificationWorker(
 		messageRepository:      messageRepository,
 		messageService:         messageService,
 		metrics:                metrics,
-		batchSize:              notificationWorkerBatchSize,
+		batchSize:              batchSize,
+		bulkInFlight:           bulkInFlight,
 		interval:               notificationWorkerInterval,
 		staleAfter:             notificationWorkerStaleAfter,
 		workerID:               uuid.NewString(),
 	}
+}
+
+// notificationWorkerSettings reads the tunables from the environment. The
+// bulk in-flight window accepts 0, which disables the per-phone cap.
+func notificationWorkerSettings() (batchSize int, bulkInFlight int) {
+	batchSize = nonNegativeIntFromEnv("PHONE_NOTIFICATION_BATCH_SIZE", notificationWorkerBatchSize)
+	if batchSize < 1 {
+		batchSize = notificationWorkerBatchSize
+	}
+	if batchSize > notificationWorkerMaxBatchSize {
+		batchSize = notificationWorkerMaxBatchSize
+	}
+
+	bulkInFlight = nonNegativeIntFromEnv("BULK_CSV_PHONE_INFLIGHT", notificationWorkerBulkInFlight)
+	if bulkInFlight > notificationWorkerMaxInFlight {
+		bulkInFlight = notificationWorkerMaxInFlight
+	}
+
+	return batchSize, bulkInFlight
+}
+
+// nonNegativeIntFromEnv parses an integer environment variable. Unlike
+// intFromEnv it accepts zero, because zero has a meaning for some settings.
+func nonNegativeIntFromEnv(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 0 {
+		return fallback
+	}
+	return value
 }
 
 // Run processes due notifications until the context is cancelled.
@@ -66,7 +112,10 @@ func (worker *NotificationWorker) Run(ctx context.Context) {
 	ctx, span, ctxLogger := worker.tracer.StartWithLogger(ctx, worker.logger)
 	defer span.End()
 
-	ctxLogger.Info(fmt.Sprintf("starting notification worker [%s] with interval [%s]", worker.workerID, worker.interval))
+	ctxLogger.Info(fmt.Sprintf(
+		"starting notification worker [%s] with interval [%s], batch size [%d] and bulk in-flight window [%d]",
+		worker.workerID, worker.interval, worker.batchSize, worker.bulkInFlight,
+	))
 	if err := worker.ProcessDue(ctx); err != nil {
 		ctxLogger.Error(err)
 	}
@@ -99,7 +148,7 @@ func (worker *NotificationWorker) ProcessDue(ctx context.Context) error {
 		worker.metrics.RecordNotificationOutcome(ctx, "stale_recovered", int(recovered))
 	}
 
-	notifications, err := worker.notificationRepository.ClaimDue(ctx, time.Now().UTC(), worker.batchSize, worker.workerID)
+	notifications, err := worker.notificationRepository.ClaimDue(ctx, time.Now().UTC(), worker.batchSize, worker.bulkInFlight, worker.workerID)
 	if err != nil {
 		return err
 	}

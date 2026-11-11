@@ -79,3 +79,55 @@ func TestShouldCancelNotification_OutstandingStatuses_AreNotCancelled(t *testing
 		})
 	}
 }
+
+func TestNotificationWorkerSettings_Defaults(t *testing.T) {
+	t.Setenv("PHONE_NOTIFICATION_BATCH_SIZE", "")
+	t.Setenv("BULK_CSV_PHONE_INFLIGHT", "")
+
+	batchSize, bulkInFlight := notificationWorkerSettings()
+
+	assert.Equal(t, 20, batchSize)
+	assert.Equal(t, 20, bulkInFlight)
+}
+
+func TestNotificationWorkerSettings_CustomValues(t *testing.T) {
+	t.Setenv("PHONE_NOTIFICATION_BATCH_SIZE", "7")
+	t.Setenv("BULK_CSV_PHONE_INFLIGHT", "35")
+
+	batchSize, bulkInFlight := notificationWorkerSettings()
+
+	assert.Equal(t, 7, batchSize)
+	assert.Equal(t, 35, bulkInFlight)
+}
+
+// Zero means "no per-phone cap" for the in-flight window, but a zero batch
+// size would stall the worker, so the batch falls back to its default.
+func TestNotificationWorkerSettings_ZeroValues(t *testing.T) {
+	t.Setenv("PHONE_NOTIFICATION_BATCH_SIZE", "0")
+	t.Setenv("BULK_CSV_PHONE_INFLIGHT", "0")
+
+	batchSize, bulkInFlight := notificationWorkerSettings()
+
+	assert.Equal(t, 20, batchSize)
+	assert.Equal(t, 0, bulkInFlight)
+}
+
+func TestNotificationWorkerSettings_ClampsToMaximums(t *testing.T) {
+	t.Setenv("PHONE_NOTIFICATION_BATCH_SIZE", "999")
+	t.Setenv("BULK_CSV_PHONE_INFLIGHT", "999")
+
+	batchSize, bulkInFlight := notificationWorkerSettings()
+
+	assert.Equal(t, notificationWorkerMaxBatchSize, batchSize)
+	assert.Equal(t, notificationWorkerMaxInFlight, bulkInFlight)
+}
+
+func TestNotificationWorkerSettings_IgnoresInvalidValues(t *testing.T) {
+	t.Setenv("PHONE_NOTIFICATION_BATCH_SIZE", "not-a-number")
+	t.Setenv("BULK_CSV_PHONE_INFLIGHT", "-5")
+
+	batchSize, bulkInFlight := notificationWorkerSettings()
+
+	assert.Equal(t, 20, batchSize)
+	assert.Equal(t, 20, bulkInFlight)
+}

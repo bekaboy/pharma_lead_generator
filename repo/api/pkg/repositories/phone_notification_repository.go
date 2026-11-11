@@ -31,7 +31,9 @@ type PhoneNotificationRepository interface {
 	CancelByMessageID(ctx context.Context, userID entities.UserID, messageID uuid.UUID, reason string) error
 
 	// ClaimDue atomically claims due pending notifications for processing.
-	ClaimDue(ctx context.Context, now time.Time, limit int, workerID string) ([]entities.PhoneNotification, error)
+	// bulkInFlight caps how many bulk messages may be outstanding on a single
+	// phone; 0 disables the cap.
+	ClaimDue(ctx context.Context, now time.Time, limit int, bulkInFlight int, workerID string) ([]entities.PhoneNotification, error)
 
 	// MarkSent marks a claimed notification as successfully sent.
 	MarkSent(ctx context.Context, notificationID uuid.UUID, sentAt time.Time) error

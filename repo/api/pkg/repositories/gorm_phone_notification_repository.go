@@ -129,10 +129,19 @@ func (repository *gormPhoneNotificationRepository) UpdateStatus(ctx context.Cont
 }
 
 // ClaimDue atomically claims due pending notifications for processing.
+//
+// Bulk CSV notifications are held back while a phone already has
+// bulkInFlight messages that were pushed to it but have not finished sending.
+// A slot is released as soon as the phone reports the message as sent,
+// delivered, failed or expired, which gives each phone a sliding window
+// instead of one large burst. Messages outside a bulk CSV send are never
+// gated. Paused sends are excluded from both the backlog count and the
+// candidate set so that a paused file cannot block a new send.
 func (repository *gormPhoneNotificationRepository) ClaimDue(
 	ctx context.Context,
 	now time.Time,
 	limit int,
+	bulkInFlight int,
 	workerID string,
 ) ([]entities.PhoneNotification, error) {
 	ctx, span := repository.tracer.Start(ctx)
@@ -140,9 +149,29 @@ func (repository *gormPhoneNotificationRepository) ClaimDue(
 
 	notifications := make([]entities.PhoneNotification, 0)
 	query := `
-		WITH due AS (
-			SELECT pn.id
+		WITH inflight AS (
+			SELECT pn.phone_id, COUNT(*) AS inflight
 			FROM phone_notifications pn
+			JOIN bulk_csv_send_recipients r ON r.message_id = pn.message_id::uuid
+			JOIN bulk_csv_sends s ON s.id = r.send_id
+			WHERE pn.status IN (?, ?)
+			  AND r.status IN (?, ?)
+			  AND s.status IN (?, ?)
+			GROUP BY pn.phone_id
+		),
+		due AS (
+			SELECT pn.id,
+			       pn.phone_id,
+			       pn.scheduled_at,
+			       pn.created_at,
+			       COALESCE(i.inflight, 0) AS inflight,
+			       EXISTS (
+			           SELECT 1
+			           FROM bulk_csv_send_recipients r
+			           WHERE r.message_id = pn.message_id::uuid
+			       ) AS is_bulk
+			FROM phone_notifications pn
+			LEFT JOIN inflight i ON i.phone_id = pn.phone_id
 			WHERE pn.status = ? AND pn.scheduled_at <= ?
 			  AND NOT EXISTS (
 				SELECT 1
@@ -151,9 +180,25 @@ func (repository *gormPhoneNotificationRepository) ClaimDue(
 				WHERE r.message_id = pn.message_id::uuid
 				  AND s.status = ?
 			  )
-			ORDER BY pn.scheduled_at ASC
+		),
+		slotted AS (
+			SELECT d.*,
+			       ROW_NUMBER() OVER (
+			           PARTITION BY d.phone_id, d.is_bulk
+			           ORDER BY d.scheduled_at ASC, d.created_at ASC
+			       ) AS slot
+			FROM due d
+		),
+		locked AS (
+			SELECT pn.id
+			FROM phone_notifications pn
+			JOIN slotted s ON s.id = pn.id
+			WHERE NOT s.is_bulk
+			   OR ? = 0
+			   OR s.slot <= GREATEST(? - s.inflight, 0)
+			ORDER BY s.scheduled_at ASC, s.created_at ASC
 			LIMIT ?
-			FOR UPDATE SKIP LOCKED
+			FOR UPDATE OF pn SKIP LOCKED
 		)
 		UPDATE phone_notifications AS n
 		SET status = ?,
@@ -161,15 +206,23 @@ func (repository *gormPhoneNotificationRepository) ClaimDue(
 			locked_by = ?,
 			attempts = n.attempts + 1,
 			updated_at = ?
-		FROM due
-		WHERE n.id = due.id
+		FROM locked
+		WHERE n.id = locked.id
 		RETURNING n.*
 	`
 	if err := repository.db.WithContext(ctx).Raw(
 		query,
+		entities.PhoneNotificationStatusProcessing,
+		entities.PhoneNotificationStatusSent,
+		entities.BulkCSVRecipientStatusScheduled,
+		entities.BulkCSVRecipientStatusSending,
+		entities.BulkCSVSendStatusQueued,
+		entities.BulkCSVSendStatusSending,
 		entities.PhoneNotificationStatusPending,
 		now,
 		entities.BulkCSVSendStatusPaused,
+		bulkInFlight,
+		bulkInFlight,
 		limit,
 		entities.PhoneNotificationStatusProcessing,
 		now,
