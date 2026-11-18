@@ -68,9 +68,11 @@ type BulkCSVRepository interface {
 	CancelRecipient(ctx context.Context, userID entities.UserID, recipientID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSendRecipient, error)
 	UpdateRecipientByMessageID(ctx context.Context, userID entities.UserID, messageID uuid.UUID, status string, timestamp time.Time, lastError string) (*entities.BulkCSVSendRecipient, error)
 
-	// Pause and resume.
+	// Pause, resume and cancel.
 	PauseSend(ctx context.Context, userID entities.UserID, sendID uuid.UUID, reason string, timestamp time.Time) (*entities.BulkCSVSend, error)
 	ResumeSend(ctx context.Context, userID entities.UserID, sendID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSend, error)
+	CancelSend(ctx context.Context, userID entities.UserID, sendID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSend, error)
+	CancelSendRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID, timestamp time.Time) ([]entities.BulkCSVSendRecipient, error)
 	MarkSendProgress(ctx context.Context, sendID uuid.UUID, timestamp time.Time) error
 	MarkSendFailure(ctx context.Context, sendID uuid.UUID, timestamp time.Time) error
 	StalledSends(ctx context.Context, idleBefore time.Time, failureStreak int, now time.Time, limit int) ([]entities.BulkCSVSend, error)
@@ -750,6 +752,14 @@ func (r *gormBulkCSVRepository) RefreshSendCounts(ctx context.Context, sendID uu
 	// scheduled batch complete while its messages were still on the handset.
 	inFlight := counts.Queued + (counts.Scheduled - counts.Sent)
 	switch {
+	case send.Status == entities.BulkCSVSendStatusCancelled:
+		// Cancelled is terminal. Messages that were already on the handset may
+		// still report back after the cancel, so keep the status and completion
+		// time instead of letting the counts rewrite them.
+		if send.CompletedAt == nil {
+			completedAt := timestamp
+			send.CompletedAt = &completedAt
+		}
 	case send.Status == entities.BulkCSVSendStatusPaused && send.Remaining > 0:
 		// Keep the pause and its completion time until the admin resumes.
 		send.CompletedAt = nil
@@ -1050,6 +1060,70 @@ func (r *gormBulkCSVRepository) ResumeSend(ctx context.Context, userID entities.
 		return nil, nil
 	}
 	return send, nil
+}
+
+// CancelSend atomically abandons a send that has not finished yet. A completed
+// or failed batch is never rewritten as cancelled.
+func (r *gormBulkCSVRepository) CancelSend(ctx context.Context, userID entities.UserID, sendID uuid.UUID, timestamp time.Time) (*entities.BulkCSVSend, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	send := new(entities.BulkCSVSend)
+	err := r.db.WithContext(ctx).Raw(`
+		UPDATE bulk_csv_sends
+		SET status = ?, pause_reason = NULL, paused_at = NULL,
+			paused_notified_at = NULL, completed_at = ?, updated_at = ?
+		WHERE id = ? AND user_id = ? AND status IN (?, ?, ?)
+		RETURNING *`,
+		entities.BulkCSVSendStatusCancelled,
+		timestamp,
+		timestamp,
+		sendID,
+		userID,
+		entities.BulkCSVSendStatusPaused,
+		entities.BulkCSVSendStatusQueued,
+		entities.BulkCSVSendStatusSending,
+	).Scan(send).Error
+	if err != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot cancel bulk CSV send [%s]", sendID))
+	}
+	if send.ID == uuid.Nil {
+		return nil, nil
+	}
+	return send, nil
+}
+
+// CancelSendRecipients marks every recipient that has not been delivered yet as
+// cancelled. Sent and delivered rows are left alone, because a message that
+// already left the handset cannot be recalled. The cancelled rows are returned
+// so the caller can cancel the messages that were already waiting on a phone.
+func (r *gormBulkCSVRepository) CancelSendRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID, timestamp time.Time) ([]entities.BulkCSVSendRecipient, error) {
+	ctx, span := r.tracer.Start(ctx)
+	defer span.End()
+
+	recipients := make([]entities.BulkCSVSendRecipient, 0)
+	err := r.db.WithContext(ctx).Raw(`
+		UPDATE bulk_csv_send_recipients
+		SET status = ?, scheduled_at = NULL, locked_at = NULL,
+			locked_by = '', updated_at = ?
+		WHERE user_id = ? AND send_id = ?
+		  AND status IN (?, ?, ?, ?, ?, ?)
+		RETURNING *`,
+		entities.BulkCSVRecipientStatusCancelled,
+		timestamp,
+		userID,
+		sendID,
+		entities.BulkCSVRecipientStatusQueued,
+		entities.BulkCSVRecipientStatusSubmitting,
+		entities.BulkCSVRecipientStatusScheduled,
+		entities.BulkCSVRecipientStatusSending,
+		entities.BulkCSVRecipientStatusFailed,
+		entities.BulkCSVRecipientStatusExpired,
+	).Scan(&recipients).Error
+	if err != nil {
+		return nil, r.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot cancel recipients for bulk CSV send [%s]", sendID))
+	}
+	return recipients, nil
 }
 
 // MarkSendProgress records a delivered/sent event and clears the failure streak.

@@ -24,6 +24,7 @@ type BulkCSVMetrics struct {
 	notificationOutcomes     otelMetric.Int64Counter
 	pauses                   otelMetric.Int64Counter
 	resumes                  otelMetric.Int64Counter
+	cancels                  otelMetric.Int64Counter
 }
 
 // NewBulkCSVMetrics creates the bulk send instrument set.
@@ -85,6 +86,11 @@ func NewBulkCSVMetrics(projectID string) *BulkCSVMetrics {
 		otelMetric.WithUnit("{send}"),
 		otelMetric.WithDescription("Number of bulk sends resumed"),
 	)
+	cancels, _ := meter.Int64Counter(
+		"httpsms.bulk.send.cancelled",
+		otelMetric.WithUnit("{send}"),
+		otelMetric.WithDescription("Number of bulk sends cancelled by the admin"),
+	)
 
 	return &BulkCSVMetrics{
 		sendCreated:              sendCreated,
@@ -98,6 +104,7 @@ func NewBulkCSVMetrics(projectID string) *BulkCSVMetrics {
 		notificationOutcomes:     notificationOutcomes,
 		pauses:                   pauses,
 		resumes:                  resumes,
+		cancels:                  cancels,
 	}
 }
 
@@ -177,4 +184,12 @@ func (metrics *BulkCSVMetrics) RecordSendResumed(ctx context.Context) {
 		return
 	}
 	metrics.resumes.Add(ctx, 1)
+}
+
+// RecordSendCancelled records a bulk send abandoned by the admin.
+func (metrics *BulkCSVMetrics) RecordSendCancelled(ctx context.Context) {
+	if metrics == nil || metrics.cancels == nil {
+		return
+	}
+	metrics.cancels.Add(ctx, 1)
 }

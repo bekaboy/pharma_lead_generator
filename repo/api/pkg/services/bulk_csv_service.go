@@ -1441,6 +1441,104 @@ func (s *BulkCSVService) Resume(ctx context.Context, userID entities.UserID, sen
 	}, nil
 }
 
+// BulkCSVCancelResult is the outcome of cancelling a send.
+type BulkCSVCancelResult struct {
+	Send      *entities.BulkCSVSend `json:"send"`
+	Remaining int                   `json:"remaining"`
+	Cancelled int64                 `json:"cancelled"`
+}
+
+// Cancel abandons every recipient of a send that has not been delivered yet.
+// Messages that already left the handset cannot be recalled; the ones still
+// waiting on the phone are cancelled on a best-effort basis. The file stays in
+// the library and can be broadcast again.
+func (s *BulkCSVService) Cancel(ctx context.Context, userID entities.UserID, sendID uuid.UUID) (*BulkCSVCancelResult, error) {
+	ctx, span, ctxLogger := s.tracer.StartWithLogger(ctx, s.logger)
+	defer span.End()
+
+	send, err := s.repository.LoadSend(ctx, userID, sendID)
+	if err != nil {
+		return nil, err
+	}
+	switch send.Status {
+	case entities.BulkCSVSendStatusCancelled:
+		// Idempotent: a second click reports the same terminal state.
+		return &BulkCSVCancelResult{Send: send, Remaining: send.Remaining, Cancelled: int64(send.Cancelled)}, nil
+	case entities.BulkCSVSendStatusPaused, entities.BulkCSVSendStatusQueued, entities.BulkCSVSendStatusSending:
+	default:
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(
+			repositories.ErrCodeConflict,
+			"send [%s] has already finished and cannot be cancelled", sendID,
+		))
+	}
+
+	now := time.Now().UTC()
+	cancelledSend, err := s.repository.CancelSend(ctx, userID, sendID, now)
+	if err != nil {
+		return nil, err
+	}
+	if cancelledSend == nil {
+		// Another worker finished the send between the load and the update.
+		current, loadErr := s.repository.LoadSend(ctx, userID, sendID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if current.Status != entities.BulkCSVSendStatusCancelled {
+			return nil, s.tracer.WrapErrorSpan(span, stacktrace.NewErrorWithCode(
+				repositories.ErrCodeConflict,
+				"send [%s] has already finished and cannot be cancelled", sendID,
+			))
+		}
+		return &BulkCSVCancelResult{Send: current, Remaining: current.Remaining, Cancelled: int64(current.Cancelled)}, nil
+	}
+
+	// Mark the recipients cancelled first. The update returns every row it
+	// touched, including the messages that were already waiting on a phone. A
+	// worker that schedules a recipient after this point sees the status change
+	// and cancels the message it just created.
+	discardedRecipients, err := s.repository.CancelSendRecipients(ctx, userID, sendID, now)
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot cancel recipients for send [%s]", sendID))
+	}
+	for range discardedRecipients {
+		s.metrics.RecordRecipientStatus(ctx, entities.BulkCSVRecipientStatusCancelled)
+	}
+
+	// Recall the messages that have not left the handset yet. Failures are
+	// expected for messages the phone already picked up, so they are logged and
+	// the cancel continues.
+	if s.messageService != nil {
+		for index := range discardedRecipients {
+			messageID := discardedRecipients[index].MessageID
+			if messageID == nil {
+				continue
+			}
+			if cancelErr := s.messageService.CancelMessage(ctx, userID, *messageID, "bulk-csv"); cancelErr != nil {
+				ctxLogger.Warn(stacktrace.Propagate(cancelErr, "cannot cancel in-flight message [%s] for send [%s]", *messageID, sendID))
+			}
+		}
+	}
+
+	updated, err := s.repository.RefreshSendCounts(ctx, sendID, now)
+	if err != nil {
+		return nil, s.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, "cannot refresh cancelled send [%s]", sendID))
+	}
+
+	// The terminal send releases ux_bulk_csv_sends_active_file, so the file can
+	// be broadcast again. If the admin already started a new send, that send
+	// owns the status and the worker moves the file back to sending.
+	if err := s.repository.UpdateFileMeta(ctx, userID, updated.FileID, entities.BulkCSVStatusReady, nil); err != nil {
+		ctxLogger.Error(stacktrace.Propagate(err, "cannot mark CSV file [%s] as ready after cancel", updated.FileID))
+	}
+
+	s.metrics.RecordSendCancelled(ctx)
+	return &BulkCSVCancelResult{
+		Send:      updated,
+		Remaining: updated.Remaining,
+		Cancelled: int64(len(discardedRecipients)),
+	}, nil
+}
+
 func (s *BulkCSVService) RetryFailedRecipients(ctx context.Context, userID entities.UserID, sendID uuid.UUID) (*BulkCSVRetryFailedResult, error) {
 	ctx, span := s.tracer.Start(ctx)
 	defer span.End()

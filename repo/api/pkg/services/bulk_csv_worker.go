@@ -216,6 +216,14 @@ func (worker *BulkCSVWorker) finalizeSend(ctx context.Context, sendID uuid.UUID,
 		return
 	}
 
+	if send.Status == entities.BulkCSVSendStatusCancelled {
+		// The admin abandoned the batch. Leave the file ready for a new send.
+		if err = worker.repository.UpdateFileMeta(ctx, send.UserID, send.FileID, entities.BulkCSVStatusReady, nil); err != nil {
+			ctxLogger.Error(err)
+		}
+		return
+	}
+
 	if send.Status == entities.BulkCSVSendStatusPaused {
 		if err = worker.repository.UpdateFileMeta(ctx, send.UserID, send.FileID, entities.BulkCSVStatusPaused, nil); err != nil {
 			ctxLogger.Error(err)

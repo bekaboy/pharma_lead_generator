@@ -182,6 +182,7 @@ const (
 	BulkCSVSendStatusQueued    = "queued"
 	BulkCSVSendStatusSending   = "sending"
 	BulkCSVSendStatusPaused    = "paused"
+	BulkCSVSendStatusCancelled = "cancelled"
 	BulkCSVSendStatusCompleted = "completed"
 	BulkCSVSendStatusPartial   = "partial"
 	BulkCSVSendStatusFailed    = "failed"

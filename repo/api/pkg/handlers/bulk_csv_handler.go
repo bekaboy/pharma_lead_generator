@@ -63,6 +63,7 @@ func (h *BulkCSVHandler) RegisterRoutes(router fiber.Router, middlewares ...fibe
 	h.register(router, fiber.MethodGet, "/v1/bulk-csv-sends/:sendID/recipients", middlewares, h.IndexRecipients)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/pause", middlewares, h.Pause)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/resume", middlewares, h.Resume)
+	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/cancel", middlewares, h.Cancel)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/recipients/:recipientID/retry", middlewares, h.RetryRecipient)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/retry-failed", middlewares, h.RetryFailedRecipients)
 	h.register(router, fiber.MethodPost, "/v1/bulk-csv-sends/:sendID/recipients/:recipientID/cancel", middlewares, h.CancelRecipient)
@@ -417,7 +418,7 @@ func (h *BulkCSVHandler) Send(c fiber.Ctx) error {
 	})
 	if err != nil {
 		if stacktrace.GetCode(err) == repositories.ErrCodeConflict {
-			return h.responseConflict(c, "This file already has an active send. Resume or stop it before starting another.")
+			return h.responseConflict(c, "This file already has an active send. Resume, cancel, or stop it before starting another.")
 		}
 		return h.handleServiceError(c, ctxLogger, err, "cannot send CSV file")
 	}
@@ -625,6 +626,30 @@ func (h *BulkCSVHandler) Resume(c fiber.Ctx) error {
 		"send":      result.Send,
 		"remaining": result.Remaining,
 		"requeued":  result.Requeued,
+	})
+}
+
+// Cancel discards the recipients of a send that have not been sent yet.
+func (h *BulkCSVHandler) Cancel(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	sendID, err := uuid.Parse(c.Params("sendID"))
+	if err != nil {
+		return h.responseBadRequest(c, err)
+	}
+
+	result, err := h.service.Cancel(ctx, h.userIDFomContext(c), sendID)
+	if err != nil {
+		if stacktrace.GetCode(err) == repositories.ErrCodeConflict {
+			return h.responseConflict(c, "This send has already finished and cannot be cancelled.")
+		}
+		return h.handleServiceError(c, ctxLogger, err, "cannot cancel send")
+	}
+	return h.responseOK(c, fmt.Sprintf("send cancelled, %d recipients discarded", result.Cancelled), fiber.Map{
+		"send":      result.Send,
+		"remaining": result.Remaining,
+		"cancelled": result.Cancelled,
 	})
 }
 
